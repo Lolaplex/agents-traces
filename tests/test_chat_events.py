@@ -230,6 +230,22 @@ def test_conversation_sessions_are_shared_across_distinct_humans(tmp_path, monke
     assert bob.session.conversation == conv
 
 
+def test_dm_resolution_does_not_inherit_room_session(tmp_path, monkeypatch):
+    from agents_workspace import Host
+
+    host = tmp_path / "host"
+    monkeypatch.setenv("AGENTS_HOST_DIR", str(host))
+    ws = Host.open(host).create("demo")
+    ident = IdentityStore(workspace=ws)
+    conv = ConversationRef("discord", "guild", "chan").key()
+
+    room = ident.resolve(channel="discord", user="111", conversation=conv)
+    dm = ident.resolve(channel="discord", user="111")
+
+    assert dm.session.id != room.session.id
+    assert dm.session.conversation == ""
+
+
 def test_conversation_trace_resume_is_not_sender_scoped(tmp_path, monkeypatch):
     from agents_workspace import Host
 

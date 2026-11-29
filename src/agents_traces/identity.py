@@ -492,6 +492,7 @@ class IdentityStore:
                 alias=alias,
                 conversation=conversation,
                 max_idle_hours=max_idle_hours,
+                exclude_conversation=not bool(conversation),
             )
         except TypeError:
             sid = trace_lookup(
@@ -687,6 +688,8 @@ class IdentityStore:
         )
         if conversation:
             stored = [r for r in stored if r.conversation == conversation]
+        else:
+            stored = [r for r in stored if not r.conversation]
         if stored:
             rec = max(stored,
                       key=lambda r: (r.last_active or r.created_at, r.id))
