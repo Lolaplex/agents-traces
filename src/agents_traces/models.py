@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
 _last_ts = ""
+_ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+ORIGIN_CLASSES = frozenset({"first_party", "foreign_ingest", "derived"})
+TRANSPORTS = frozenset({"local", "replicated"})
+SYNC_SCOPES = frozenset({"none", "workspace", "room"})
 
 
 def now_utc_iso() -> str:
@@ -21,6 +27,56 @@ def now_utc_iso() -> str:
         ts = (base + timedelta(milliseconds=1)).isoformat().replace("+00:00", "Z")
     _last_ts = ts
     return ts
+
+
+def mint_ulid() -> str:
+    """26-char Crockford base32 ULID: 48-bit ms time + 80-bit randomness."""
+    t_ms = int(time.time() * 1000)
+    rand = int.from_bytes(os.urandom(10), "big")
+    value = (t_ms << 80) | rand
+    chars = []
+    for _ in range(26):
+        chars.append(_ULID_ALPHABET[value & 31])
+        value >>= 5
+    return "".join(reversed(chars))
+
+
+def mint_event_id() -> str:
+    """Stable unique id for one trace event (not a dedupe key)."""
+    return "evt_" + mint_ulid()
+
+
+def infer_origin_class(origin: str | None) -> str:
+    """Map legacy transport-shaped origin onto the epistemic event class."""
+    if origin == "ingested":
+        return "foreign_ingest"
+    if origin == "store":
+        return "derived"
+    return "first_party"
+
+
+def normalize_epistemic_fields(event: "TraceEvent") -> "TraceEvent":
+    """Populate optional provenance fields for newly typed event families.
+
+    Missing values are interpreted fail-closed by readers: local transport,
+    first-party live lineage, and sync_scope ``none``. This helper makes those
+    values explicit for chat/social events without rewriting historical rows.
+    """
+    if not event.event_id:
+        event.event_id = mint_event_id()
+    if not event.origin_class:
+        event.origin_class = infer_origin_class(event.origin)
+    if not event.transport:
+        event.transport = "local"
+    if not event.sync_scope:
+        event.sync_scope = "none"
+    if event.origin_class not in ORIGIN_CLASSES:
+        raise ValueError(f"invalid origin_class: {event.origin_class!r}")
+    if event.transport not in TRANSPORTS:
+        raise ValueError(f"invalid transport: {event.transport!r}")
+    if event.sync_scope not in SYNC_SCOPES:
+        raise ValueError(f"invalid sync_scope: {event.sync_scope!r}")
+    return event
 
 
 @dataclass
@@ -51,6 +107,16 @@ class TraceEvent:
     file: Optional[str] = None
     lines_added: Optional[int] = None
     lines_removed: Optional[int] = None
+
+    # First-party epistemic/provenance fields (optional for compatibility).
+    # Absence means the fail-closed legacy interpretation: first-party live
+    # lineage, local transport, and no replication scope.
+    origin_class: Optional[str] = None  # first_party | foreign_ingest | derived
+    producer: Optional[str] = None
+    transport: Optional[str] = None  # local | replicated
+    event_id: Optional[str] = None
+    natural_key: Optional[str] = None
+    sync_scope: Optional[str] = None  # none | workspace | room
 
     # Arbitrary metadata
     metadata: Optional[Dict[str, Any]] = None
@@ -85,6 +151,12 @@ class TraceEvent:
             "file",
             "lines_added",
             "lines_removed",
+            "origin_class",
+            "producer",
+            "transport",
+            "event_id",
+            "natural_key",
+            "sync_scope",
             "metadata",
         }
         kwargs: Dict[str, Any] = {}

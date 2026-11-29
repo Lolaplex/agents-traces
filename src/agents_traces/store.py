@@ -13,7 +13,7 @@ try:
 except ImportError:
     Workspace = None  # type: ignore[assignment]
 
-from .models import TraceEvent
+from .models import TraceEvent, normalize_epistemic_fields
 from .redact import Redactor, default_redactor
 
 
@@ -68,6 +68,7 @@ class TraceStore:
         """
         from .content import spill_overflow
 
+        normalize_epistemic_fields(event)
         self.redactor.redact_event(event)
         spill_overflow(self.traces_dir, event)
         # Extract target date from event timestamp if possible, fallback to today
@@ -221,6 +222,7 @@ class TraceStore:
         user: str = "",
         project: str = "",
         alias: str = "",
+        conversation: str = "",
         days: int = 90,
         max_idle_hours: float = 0.0,
     ) -> Optional[str]:
@@ -239,6 +241,8 @@ class TraceStore:
             if user and str(md.get("user") or "") != str(user):
                 continue
             if project and str(md.get("project") or "") != project:
+                continue
+            if conversation and str(md.get("conversation") or "") != conversation:
                 continue
             if alias:
                 ev_alias = str(md.get("alias") or "")
