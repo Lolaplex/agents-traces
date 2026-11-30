@@ -7,14 +7,16 @@ vendor folder. Memory holds pointers only. Binaries are referenced, not inlined
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
 from .content import content_sha256, load_retained
 from .identity import alias_id, legacy_session_id
-from .models import TraceEvent
+from .models import TraceEvent, normalize_epistemic_fields
 from .prompt import HISTORY_CHARS, PREVIEW_CHARS, collapse_old_stdio, preview_text, stamp_content
 from .store import TraceStore
 
@@ -233,6 +235,158 @@ def _merge_store_msgs(
     return out
 
 
+_RESERVED_SPEAKER_LABELS = {"system", "assistant", "tool", "user", "klanker"}
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _actor_meta(event: TraceEvent) -> dict[str, Any]:
+    actor = _meta(event).get("actor")
+    return actor if isinstance(actor, dict) else {}
+
+
+def _actor_key(event: TraceEvent) -> str:
+    md = _meta(event)
+    actor = _actor_meta(event)
+    for key in ("user_id", "did"):
+        if actor.get(key):
+            return str(actor[key])
+    if actor.get("provider") and actor.get("subject"):
+        return str(actor["provider"]) + ":" + str(actor["subject"])
+    if md.get("user_id"):
+        return str(md["user_id"])
+    if md.get("alias"):
+        return str(md["alias"])
+    if md.get("user"):
+        return "legacy:" + str(md["user"])
+    return ""
+
+
+def _speaker_base_label(event: TraceEvent) -> str:
+    md = _meta(event)
+    actor = _actor_meta(event)
+    label = (
+        str(actor.get("display_name") or "")
+        or str(actor.get("server_nick") or "")
+        or str(actor.get("username") or "")
+        or str(md.get("display_name") or "")
+        or str(md.get("username") or "")
+    )
+    label = _CONTROL_CHARS.sub(" ", label).strip()
+    label = label.replace("<", "").replace(">", "")
+    label = " ".join(label.split())[:40].strip().strip(":")
+    lowered = label.lower()
+    if not label:
+        key = _actor_key(event) or "unknown"
+        label = "member-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:4]
+    elif lowered in _RESERVED_SPEAKER_LABELS or any(
+        lowered.startswith(name + " ") or lowered.startswith(name + "-")
+        for name in _RESERVED_SPEAKER_LABELS
+    ):
+        label += "-member"
+    return label
+
+
+def _speaker_labels(events: list[TraceEvent]) -> dict[str, str]:
+    """Stable sanitized labels for human actors, disambiguated without raw IDs."""
+    base: dict[str, str] = {}
+    human_events: list[TraceEvent] = []
+    for event in events:
+        if event.type != "message":
+            continue
+        role = str(_meta(event).get("role") or "user").lower()
+        if role != "user":
+            continue
+        key = _actor_key(event)
+        if not key:
+            continue
+        human_events.append(event)
+        base.setdefault(key, _speaker_base_label(event))
+    labels: dict[str, str] = {}
+    by_label: dict[str, list[str]] = {}
+    for key, label in base.items():
+        by_label.setdefault(label.lower(), []).append(key)
+    for key, label in base.items():
+        keys = by_label.get(label.lower()) or []
+        if len(keys) > 1:
+            suffix = hashlib.sha256(key.encode("utf-8")).hexdigest()[:4]
+            labels[key] = f"{label}-{suffix}"
+        else:
+            labels[key] = label
+    return labels
+
+
+def _reaction_target_key(event: TraceEvent) -> str:
+    md = _meta(event)
+    target = md.get("target") if isinstance(md.get("target"), dict) else {}
+    return str(target.get("event_id") or target.get("platform_message_id") or "")
+
+
+def _message_reaction_keys(event: TraceEvent) -> set[str]:
+    md = _meta(event)
+    keys = set()
+    if event.event_id:
+        keys.add(str(event.event_id))
+    platform = md.get("platform") if isinstance(md.get("platform"), dict) else {}
+    if platform.get("message_id"):
+        keys.add(str(platform["message_id"]))
+    return keys
+
+
+def _reaction_summaries(reactions: list[TraceEvent]) -> dict[str, str]:
+    """Project reaction state compactly; raw actor/platform ids never render."""
+    state: dict[str, dict[str, dict[str, bool]]] = {}
+    aggregate: dict[str, dict[str, int]] = {}
+    for event in sorted(reactions, key=lambda e: e.ts or ""):
+        md = _meta(event)
+        target = _reaction_target_key(event)
+        emoji = md.get("emoji") if isinstance(md.get("emoji"), dict) else {}
+        emoji_key = str(emoji.get("key") or emoji.get("unicode") or emoji.get("name") or "")
+        if not target or not emoji_key:
+            continue
+        action = str(md.get("action") or "").lower()
+        actor = md.get("actor") if isinstance(md.get("actor"), dict) else {}
+        actor_key = str(actor.get("user_id") or actor.get("did") or actor.get("subject") or "aggregate")
+        target_state = state.setdefault(target, {})
+        if action == "add":
+            target_state.setdefault(emoji_key, {})[actor_key] = True
+        elif action == "remove":
+            target_state.setdefault(emoji_key, {}).pop(actor_key, None)
+        elif action == "remove_all":
+            state[target] = {}
+            aggregate.pop(target, None)
+            target_state = state.setdefault(target, {})
+        elif action == "remove_emoji":
+            target_state.pop(emoji_key, None)
+            aggregate.get(target, {}).pop(emoji_key, None)
+        elif action == "count":
+            try:
+                aggregate.setdefault(target, {})[emoji_key] = int(md.get("count") or 0)
+            except (TypeError, ValueError):
+                pass
+    out: dict[str, str] = {}
+    labels: dict[str, str] = {}
+    for event in reactions:
+        md = _meta(event)
+        emoji = md.get("emoji") if isinstance(md.get("emoji"), dict) else {}
+        key = str(emoji.get("key") or "")
+        if key:
+            labels[key] = str(emoji.get("unicode") or emoji.get("name") or key)
+    targets = set(state) | set(aggregate)
+    for target in targets:
+        parts: list[str] = []
+        keys = sorted(set(state.get(target, {})) | set(aggregate.get(target, {})))
+        for emoji_key in keys:
+            count = len(state.get(target, {}).get(emoji_key) or {})
+            count += int(aggregate.get(target, {}).get(emoji_key) or 0)
+            if count <= 0:
+                continue
+            label = labels.get(emoji_key) or emoji_key
+            parts.append(label if count == 1 else f"{label}×{count}")
+        if parts:
+            out[target] = ", ".join(parts)
+    return out
+
+
 def assemble_messages(
     session: str,
     *,
@@ -241,6 +395,7 @@ def assemble_messages(
     days: int = 30,
     include_tools: bool = False,
     include_prev_session: bool = True,
+    room_mode: Optional[bool] = None,
 ) -> list[dict[str, Any]]:
     """Rebuild a prompt projection, not the log.
 
@@ -250,22 +405,18 @@ def assemble_messages(
     target = store or TraceStore()
     files = target.list_trace_files(days=days)
     wanted = {"message", "frame"} | ({"tool_call"} if include_tools else set())
-    all_events = [
-        e
-        for e in target.iter_events(files=files, session_id=session)
-        if e.type in wanted
-    ]
+    scanned_events = list(target.iter_events(files=files, session_id=session))
+    all_events = [e for e in scanned_events if e.type in wanted]
+    reaction_events = [e for e in scanned_events if e.type == "chat_reaction"]
     if len(all_events) < limit and days is not None:
         # Sparse recent history: widen only across files not yet scanned.
         scanned = set(files)
         all_files = target.list_trace_files()
         extra_files = [f for f in all_files if f not in scanned]
         if extra_files:
-            all_events.extend(
-                e
-                for e in target.iter_events(files=extra_files, session_id=session)
-                if e.type in wanted
-            )
+            extra_events = list(target.iter_events(files=extra_files, session_id=session))
+            all_events.extend(e for e in extra_events if e.type in wanted)
+            reaction_events.extend(e for e in extra_events if e.type == "chat_reaction")
         files = all_files
     if include_prev_session and len(all_events) < limit and store is None:
         try:
@@ -299,6 +450,18 @@ def assemble_messages(
             continue
         events.append(e)
 
+    human_keys = {
+        _actor_key(e)
+        for e in events
+        if e.type == "message"
+        and str(_meta(e).get("role") or "user").lower() == "user"
+        and _actor_key(e)
+    }
+    declared_room = any(bool(_meta(e).get("room_mode")) for e in events)
+    is_room = bool(room_mode) if room_mode is not None else (declared_room or len(human_keys) > 1)
+    speaker_labels = _speaker_labels(events) if is_room else {}
+    reaction_summary = _reaction_summaries(reaction_events)
+
     out: list[dict[str, Any]] = []
     for event in events:
         if is_frame(event):
@@ -326,6 +489,17 @@ def assemble_messages(
             )
             if suffix:
                 content = f"{content}\n{suffix}" if content else suffix
+            if is_room and role == "user":
+                label = speaker_labels.get(_actor_key(event), "")
+                if label:
+                    content = f"{label}: {content}" if content else f"{label}:"
+            reaction_bits = [
+                reaction_summary[key]
+                for key in sorted(_message_reaction_keys(event))
+                if key in reaction_summary
+            ]
+            if reaction_bits:
+                content = f"{content}\n[reactions: {'; '.join(reaction_bits)}]" if content else f"[reactions: {'; '.join(reaction_bits)}]"
             content = stamp_content(event.ts or "", content)
             out.append({"role": role, "content": content})
         elif include_tools and event.type == "tool_call":
@@ -376,6 +550,13 @@ def record_message(
     persona: str = "",
     binary_refs: Optional[list[dict[str, str]]] = None,
     origin: str = "live",
+    metadata_extra: Optional[dict[str, Any]] = None,
+    event_id: str = "",
+    natural_key: str = "",
+    producer: str = "",
+    origin_class: str = "",
+    transport: str = "",
+    sync_scope: str = "",
 ) -> TraceEvent:
     """Append one chat turn. Provenance of who engaged lives on the event.
 
@@ -414,11 +595,31 @@ def record_message(
         metadata["project"] = project
     if binary_refs:
         metadata["binary_refs"] = binary_refs
+    if metadata_extra:
+        for key, value in metadata_extra.items():
+            if value not in (None, "", {}, []):
+                metadata[key] = value
     event = TraceEvent(
         session=session,
         type="message",
         origin=origin,
+        origin_class=origin_class or None,
+        producer=producer or None,
+        transport=transport or None,
+        event_id=event_id or None,
+        natural_key=natural_key or None,
+        sync_scope=sync_scope or None,
         metadata=metadata,
     )
+    if metadata.get("schema") or event_id or natural_key or producer or origin_class or transport or sync_scope:
+        normalize_epistemic_fields(event)
     target.append(event)
     return event
+
+
+def __getattr__(name: str):
+    if name in {"record_chat_message", "record_chat_reaction", "record_chat_delivery"}:
+        from . import chat_events
+
+        return getattr(chat_events, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

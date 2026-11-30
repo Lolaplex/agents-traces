@@ -8,8 +8,14 @@ Every trace event in `<ws>/traces/YYYY-MM-DD.jsonl` is a single JSON object.
 |---|---|---|---|
 | `ts` | string | Yes | ISO 8601 UTC timestamp (e.g. `"2026-08-20T03:15:22Z"`). |
 | `session` | string | Yes | Session identifier. |
-| `type` | string | Yes | `tool_call`, `llm_call`, `file_edit`, `error`, `session_start`, `session_end`, `message`, or `custom`. |
+| `type` | string | Yes | `tool_call`, `llm_call`, `file_edit`, `error`, `session_start`, `session_end`, `message`, `chat_reaction`, `chat_delivery`, or `custom`. |
 | `origin` | string | No | `live` or `ingested`. Omitted on older lines. |
+| `origin_class` | string | No | Epistemic lineage: `first_party`, `foreign_ingest`, or `derived`. Absent on older lines; readers interpret absence according to `origin` (`ingested` → `foreign_ingest`, store projections → `derived`, otherwise `first_party`). |
+| `producer` | string | No | Component that wrote the fact, e.g. `runner.loop`, `discord-adapter`, or `telegram-adapter`. |
+| `transport` | string | No | `local` or `replicated`. Absent means local. Replication preserves `origin_class`; it does not turn first-party facts into imports. |
+| `event_id` | string | No | Stable unique event id (`evt_<ULID>`). Identity, not a dedupe key. |
+| `natural_key` | string | No | Idempotency key for replayable external facts (platform message/reaction/delivery). |
+| `sync_scope` | string | No | `none`, `workspace`, or `room`. Absent means `none` (fail closed; not replicated). |
 
 ---
 
@@ -91,12 +97,106 @@ One chat turn. `metadata.role` is `user`, `assistant`, `system`, or `tool`. `met
 
 `record_message` always stores `digest` (first 12 hex chars of SHA-256), `sha256`, and `chars` for the full text. Older lines may omit them.
 
-### 6. `session_start` & `session_end`
+Schema-tagged chat messages written by `record_chat_message` remain ordinary `type="message"` events for backward-compatible prompt assembly. They add `metadata.schema="agents-traces.chat/v1"` plus optional structured provenance:
+
+```json
+{
+  "type": "message",
+  "event_id": "evt_01J…",
+  "natural_key": "chatmsg:discord:discord%3Ag1%3Ac1:m1",
+  "origin_class": "first_party",
+  "producer": "discord-adapter",
+  "transport": "local",
+  "sync_scope": "room",
+  "metadata": {
+    "schema": "agents-traces.chat/v1",
+    "role": "user",
+    "content": "hello",
+    "conversation": "discord:g1:c1:thread1",
+    "conversation_ref": {"platform": "discord", "space_id": "g1", "channel_id": "c1", "thread_id": "thread1"},
+    "actor": {
+      "kind": "user",
+      "provider": "discord",
+      "subject": "111",
+      "username": "ada.lovelace",
+      "display_name": "Ada",
+      "server_nick": "Ada",
+      "user_id": "u_…",
+      "did": "did:web:…"
+    },
+    "platform": {"platform": "discord", "space_id": "g1", "channel_id": "c1", "thread_id": "thread1", "message_id": "m1"},
+    "room_mode": true
+  }
+}
+```
+
+`subject`, `username`, `display_name`, and `server_nick` are distinct claims. None is a canonical identity by itself. `conversation` is the delivery room key (`platform:space:channel[:thread]`), not the actor. Sessions may bind to `(workspace, persona, conversation)` while each message still carries the actual speaking user.
+
+### 6. `chat_reaction`
+Feedback-only reaction fact. It must never trigger a model turn and carries no command, approval, or control authority.
+
+```json
+{
+  "type": "chat_reaction",
+  "event_id": "evt_01J…",
+  "natural_key": "chatreact:add:discord:…",
+  "origin_class": "first_party",
+  "sync_scope": "room",
+  "metadata": {
+    "schema": "agents-traces.chat-reaction/v1",
+    "action": "add",
+    "emoji": {"key": "👍", "unicode": "👍", "name": "thumbs up"},
+    "actor": {"kind": "user", "provider": "discord", "subject": "111", "display_name": "Ada"},
+    "target": {"platform_message_id": "m1", "event_id": "evt_01J…"},
+    "conversation": "discord:g1:c1"
+  }
+}
+```
+
+Actions are `add`, `remove`, `remove_all`, `remove_emoji`, and `count`. Anonymous aggregate counts use an aggregate actor shape and have zero authority. `natural_key` includes the action so repeated delivery of the same action dedupes, while a later legitimate remove/add transition remains a new fact.
+
+### 7. `chat_delivery`
+Durable correlation between one run/session and outbound platform message ids.
+
+```json
+{
+  "type": "chat_delivery",
+  "event_id": "evt_01J…",
+  "natural_key": "chatdelivery:discord:…",
+  "origin_class": "first_party",
+  "sync_scope": "room",
+  "metadata": {
+    "schema": "agents-traces.chat-delivery/v1",
+    "actor": {"kind": "agent", "provider": "klanker", "subject": "default"},
+    "platform_message_ids": ["out-1", "out-2"],
+    "delivery": {"run_id": "run-1", "part_count": 2},
+    "conversation": "discord:g1:c1"
+  }
+}
+```
+
+### 8. `session_start` & `session_end`
 Demarcate run boundaries.
 ```json
 {"ts": "2026-08-20T03:15:00Z", "session": "s-8f92a", "type": "session_start", "model": "gemini-3.7-flash"}
 {"ts": "2026-08-20T03:15:35Z", "session": "s-8f92a", "type": "session_end"}
 ```
+
+### 9. Replication envelope
+`agents-sync.opdist` v2 carries an `op="events"` envelope of typed first-party rows. The sender filters with `agents_traces.replication.syncable_event`; the receiver restores with `replicated_event` / `append_replicated_event`.
+
+```json
+{
+  "v": 2,
+  "actor": "nodeA",
+  "seq": 17,
+  "hlc": "2026-08-20T03:15:22Z",
+  "op": "events",
+  "events": [{"ts": "...", "session": "ses_room", "type": "chat_reaction", "origin_class": "first_party", "sync_scope": "room", "event_id": "evt_01J…"}]
+}
+```
+
+Fail-closed rules: `sync_scope` must be `workspace` or `room`, `origin_class` must remain `first_party`, and every row needs `event_id` or `natural_key`. Replication sets `transport="replicated"` and never rewrites provenance. The durable receiver dedupes by `event_id`, falling back to `natural_key`.
 
 ---
 

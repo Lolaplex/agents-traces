@@ -13,7 +13,7 @@ try:
 except ImportError:
     Workspace = None  # type: ignore[assignment]
 
-from .models import TraceEvent
+from .models import TraceEvent, normalize_epistemic_fields
 from .redact import Redactor, default_redactor
 
 
@@ -68,6 +68,7 @@ class TraceStore:
         """
         from .content import spill_overflow
 
+        normalize_epistemic_fields(event)
         self.redactor.redact_event(event)
         spill_overflow(self.traces_dir, event)
         # Extract target date from event timestamp if possible, fallback to today
@@ -221,13 +222,18 @@ class TraceStore:
         user: str = "",
         project: str = "",
         alias: str = "",
+        conversation: str = "",
         days: int = 90,
         max_idle_hours: float = 0.0,
+        exclude_conversation: bool = False,
     ) -> Optional[str]:
         """Resume thread from traces: newest session matching channel/user/project.
 
         With ``max_idle_hours > 0``, a session whose last event is older than
         that many hours ago is not resumed (caller mints a fresh thread).
+        ``exclude_conversation`` is the DM/legacy lookup guard: conversationless
+        callers must not inherit a room session merely because the same human
+        spoke there most recently.
         """
         last_ts_by_session: dict[str, str] = {}
         for event in self.iter_events(files=self.list_trace_files(days=days)):
@@ -239,6 +245,10 @@ class TraceStore:
             if user and str(md.get("user") or "") != str(user):
                 continue
             if project and str(md.get("project") or "") != project:
+                continue
+            if conversation and str(md.get("conversation") or "") != conversation:
+                continue
+            if exclude_conversation and not conversation and str(md.get("conversation") or ""):
                 continue
             if alias:
                 ev_alias = str(md.get("alias") or "")

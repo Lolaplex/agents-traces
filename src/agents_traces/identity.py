@@ -14,19 +14,19 @@ from __future__ import annotations
 import json
 import os
 import re
-import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from .conversation import conversation_key
+from .models import mint_ulid
+
 try:
     from agents_workspace import Workspace
 except ImportError:
     Workspace = None  # type: ignore[assignment]
-
-_ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
 _ID_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
@@ -37,18 +37,6 @@ def _valid_id(raw: str, kind: str) -> str:
     if not _ID_OK.match(v):
         raise ValueError(f"invalid {kind} id: {raw!r}")
     return v
-
-
-def mint_ulid() -> str:
-    """ULID: 48-bit ms timestamp + 80-bit randomness, Crockford base32."""
-    ts_ms = int(time.time() * 1000)
-    rand = int.from_bytes(os.urandom(10), "big")
-    value = (ts_ms << 80) | rand
-    chars = []
-    for _ in range(26):
-        chars.append(_ULID_ALPHABET[value & 31])
-        value >>= 5
-    return "".join(reversed(chars))
 
 
 def _host_dir_fallback() -> Path:
@@ -180,7 +168,7 @@ class UserRecord:
 
 @dataclass
 class SessionRecord:
-    """A conversation thread keyed by workspace + user + persona.
+    """A conversation thread keyed by workspace + user/conversation + persona.
 
     Sessions live under ``<ws>/personas/<persona>/sessions/<id>.json`` and
     are created only via API/CLI resolve paths - never implicitly by reads.
@@ -191,6 +179,7 @@ class SessionRecord:
     workspace: str = ""
     persona: str = ""
     channel: str = ""
+    conversation: str = ""
     workdir: str = ""
     created_at: str = ""
     last_active: str = ""
@@ -206,7 +195,7 @@ class SessionRecord:
             "start_date": self.start_date,
             "created_at": self.created_at,
         }
-        for key in ("workspace", "persona", "channel", "workdir",
+        for key in ("workspace", "persona", "channel", "conversation", "workdir",
                     "last_active", "prev_session",
                     "goal", "status", "result"):
             value = getattr(self, key)
@@ -223,6 +212,7 @@ class SessionRecord:
             workspace=str(data.get("workspace") or ""),
             persona=str(data.get("persona") or ""),
             channel=str(data.get("channel") or ""),
+            conversation=str(data.get("conversation") or ""),
             workdir=str(data.get("workdir") or ""),
             created_at=str(data.get("created_at") or ""),
             last_active=str(data.get("last_active") or ""),
@@ -437,7 +427,8 @@ class IdentityStore:
         return user
 
     def _mint_session(self, user: UserRecord, *, persona: str = "",
-                      channel: str = "", workdir: str = "") -> SessionRecord:
+                      channel: str = "", conversation: str = "",
+                      workdir: str = "") -> SessionRecord:
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         return SessionRecord(
             id=mint_session_id(),
@@ -446,6 +437,7 @@ class IdentityStore:
             workspace=self.ws_id,
             persona=persona,
             channel=channel,
+            conversation=conversation,
             workdir=workdir,
             created_at=now,
             last_active=now,
@@ -481,6 +473,7 @@ class IdentityStore:
         user: str | int,
         project: str,
         alias: str,
+        conversation: str = "",
         trace_lookup: Optional[Callable[..., Optional[str]]] = None,
         max_idle_hours: float = 0.0,
     ) -> Optional[SessionRecord]:
@@ -497,13 +490,15 @@ class IdentityStore:
                 user=str(user),
                 project=project,
                 alias=alias,
+                conversation=conversation,
                 max_idle_hours=max_idle_hours,
+                exclude_conversation=not bool(conversation),
             )
         except TypeError:
             sid = trace_lookup(
                 channel=channel, user=str(user), project=project, alias=alias
             )
-        if not sid:
+        if not sid and not conversation:
             # Empty local traces on this host: resume via the synced
             # msg:* projection in <ws>/store.db (no-op when unavailable).
             try:
@@ -558,12 +553,14 @@ class IdentityStore:
         workdir: str = "",
         new_session: bool = False,
         project: str = "",
+        conversation: str = "",
         legacy_exists: Optional[Callable[[str], bool]] = None,
         max_idle_hours: float = 4.0,
         trace_lookup: Optional[Callable[..., Optional[str]]] = None,
     ) -> Resolved:
         """Map channel handle (+ optional session) onto one person + thread."""
         alias = alias_id(channel, user) if (channel and str(user).strip()) else ""
+        conversation = conversation_key(conversation)
         if not alias and not user_id and not session:
             raise ValueError("channel+user, user_id, or session is required")
 
@@ -592,9 +589,13 @@ class IdentityStore:
                 # first created, not a privileged default
                 persona=persona_id,
                 channel=channel,
+                conversation=conversation,
                 workdir=workdir,
                 created_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             )
+            if existing and conversation and not rec.conversation:
+                rec.conversation = conversation
+                sessions.put(rec)
             if not existing:
                 sessions.put(rec)
             if alias and alias not in person.aliases:
@@ -612,20 +613,23 @@ class IdentityStore:
         if new_session or session.lower() in ("new", "new_session"):
             rec = sessions.put(
                 self._mint_session(person, persona=persona_id,
-                                   channel=channel, workdir=workdir))
+                                   channel=channel, conversation=conversation,
+                                   workdir=workdir))
             self.save()
             return Resolved(user=person, session=rec, alias=alias)
 
         traced = self._session_from_traces(
             channel=channel,
-            user=user,
+            user="" if conversation else user,
             project=project,
-            alias=alias,
+            alias="" if conversation else alias,
+            conversation=conversation,
             trace_lookup=trace_lookup,
             max_idle_hours=max_idle_hours,
         )
         if traced is not None:
-            traced.user = person.id
+            if not traced.user:
+                traced.user = person.id
             existing = sessions.get(traced.id)
             if existing:
                 traced = existing
@@ -634,6 +638,10 @@ class IdentityStore:
                 traced.persona = persona_id
                 traced.channel = channel
                 # traced ids come from ingest too — persist only storable ones
+                if _ID_OK.match(traced.id):
+                    sessions.put(traced)
+            if conversation and not traced.conversation:
+                traced.conversation = conversation
                 if _ID_OK.match(traced.id):
                     sessions.put(traced)
             self.save()
@@ -651,9 +659,10 @@ class IdentityStore:
         stale = (
             self._session_from_traces(
                 channel=channel,
-                user=user,
+                user="" if conversation else user,
                 project=project,
-                alias=alias,
+                alias="" if conversation else alias,
+                conversation=conversation,
                 trace_lookup=trace_lookup,
                 max_idle_hours=0.0,
             )
@@ -662,17 +671,25 @@ class IdentityStore:
         )
         if stale is not None:
             rec = self._mint_session(person, persona=persona_id,
-                                     channel=channel, workdir=workdir)
+                                     channel=channel, conversation=conversation,
+                                     workdir=workdir)
             rec.prev_session = stale.id
             self._record_rollover(rec.id, stale.id)
             sessions.put(rec)
             self.save()
             return Resolved(user=person, session=rec, alias=alias)
 
-        # One active session per (workspace, user, persona): when traces
-        # hold no resumable thread, reuse the stored record instead of
-        # minting another session for the same tuple.
-        stored = sessions.list(persona=persona_id, user=person.id)
+        # One active session per (workspace, user, persona) in DM mode. In
+        # room mode the conversation is the shared key, so a second human
+        # must find the same record instead of forking a private session.
+        stored = sessions.list(
+            persona=persona_id,
+            user="" if conversation else person.id,
+        )
+        if conversation:
+            stored = [r for r in stored if r.conversation == conversation]
+        else:
+            stored = [r for r in stored if not r.conversation]
         if stored:
             rec = max(stored,
                       key=lambda r: (r.last_active or r.created_at, r.id))
@@ -680,7 +697,7 @@ class IdentityStore:
             return Resolved(user=person, session=rec, alias=alias,
                             legacy=not rec.id.startswith("ses_"))
 
-        if alias and channel and str(user).strip():
+        if not conversation and alias and channel and str(user).strip():
             old = legacy_session_id(channel, user)
             exists = bool(legacy_exists(old)) if legacy_exists is not None else False
             if exists:
@@ -695,7 +712,8 @@ class IdentityStore:
 
         rec = sessions.put(
             self._mint_session(person, persona=persona_id,
-                               channel=channel, workdir=workdir))
+                               channel=channel, conversation=conversation,
+                               workdir=workdir))
         self.save()
         return Resolved(user=person, session=rec, alias=alias)
 
