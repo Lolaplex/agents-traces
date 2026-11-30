@@ -182,6 +182,22 @@ Demarcate run boundaries.
 {"ts": "2026-08-20T03:15:35Z", "session": "s-8f92a", "type": "session_end"}
 ```
 
+### 9. Replication envelope
+`agents-sync.opdist` v2 carries an `op="events"` envelope of typed first-party rows. The sender filters with `agents_traces.replication.syncable_event`; the receiver restores with `replicated_event` / `append_replicated_event`.
+
+```json
+{
+  "v": 2,
+  "actor": "nodeA",
+  "seq": 17,
+  "hlc": "2026-08-20T03:15:22Z",
+  "op": "events",
+  "events": [{"ts": "...", "session": "ses_room", "type": "chat_reaction", "origin_class": "first_party", "sync_scope": "room", "event_id": "evt_01J…"}]
+}
+```
+
+Fail-closed rules: `sync_scope` must be `workspace` or `room`, `origin_class` must remain `first_party`, and every row needs `event_id` or `natural_key`. Replication sets `transport="replicated"` and never rewrites provenance. The durable receiver dedupes by `event_id`, falling back to `natural_key`.
+
 ---
 
 ## Retained content

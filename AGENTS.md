@@ -3,6 +3,7 @@
 ## Architecture Principles
 - **Zero Heavy Dependencies**: Pure Python standard library + `mcp>=1.0.0,<2`. No vector DBs, no Docker, no external daemons.
 - **Append-Only JSONL**: Daily files `<ws>/traces/YYYY-MM-DD.jsonl` (`AGENTS_TRACES_DIR` overrides). The one rewrite is `drop_sessions`: ingested product-jsonl twins of live MCP tool calls. Conversation bodies stay in the product folder, never markdown memory.
+- **Replication boundary**: `replication.py` is the only wire filter/receiver for first-party trace events. `sync_scope="none"`, foreign ingests, and derived projections never cross; replicated rows keep `origin_class="first_party"` and gain `transport="replicated"`.
 - **Identity directory**: `<host>/users.json` (`AGENTS_USERS_FILE`, legacy `identity.json`) maps aliases → `u_…` only. Thread resume: `TraceStore.find_latest_session(channel, user, project)`. Human profile: `USER.md`. Crypto: `agents-keys`.
 - **Sub-0.05ms Append**: Direct atomic file append with zero lock contention.
 
