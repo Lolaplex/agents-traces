@@ -272,17 +272,16 @@ def _speaker_base_label(event: TraceEvent) -> str:
         or str(md.get("username") or "")
     )
     label = _CONTROL_CHARS.sub(" ", label).strip()
-    label = label.replace("<", "").replace(">", "")
-    label = " ".join(label.split())[:40].strip().strip(":")
+    label = label.replace("<", "").replace(">", "").replace(":", " ")
+    label = " ".join(label.split())[:40].strip()
     lowered = label.lower()
     if not label:
         key = _actor_key(event) or "unknown"
         label = "member-" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:4]
-    elif lowered in _RESERVED_SPEAKER_LABELS or any(
-        lowered.startswith(name + " ") or lowered.startswith(name + "-")
-        for name in _RESERVED_SPEAKER_LABELS
-    ):
-        label += "-member"
+    else:
+        first_token = re.split(r"[\s-]+", lowered, maxsplit=1)[0]
+        if lowered in _RESERVED_SPEAKER_LABELS or first_token in _RESERVED_SPEAKER_LABELS:
+            label += "-member"
     return label
 
 
@@ -315,10 +314,21 @@ def _speaker_labels(events: list[TraceEvent]) -> dict[str, str]:
     return labels
 
 
-def _reaction_target_key(event: TraceEvent) -> str:
+def _reaction_target_key(event: TraceEvent, aliases: Optional[dict[str, str]] = None) -> str:
     md = _meta(event)
     target = md.get("target") if isinstance(md.get("target"), dict) else {}
-    return str(target.get("event_id") or target.get("platform_message_id") or "")
+    keys = [
+        str(target.get(field) or "")
+        for field in ("event_id", "platform_message_id")
+    ]
+    keys = [key for key in keys if key]
+    if not keys:
+        return ""
+    alias_map = aliases or {}
+    for key in keys:
+        if key in alias_map:
+            return str(alias_map[key])
+    return keys[0]
 
 
 def _message_reaction_keys(event: TraceEvent) -> set[str]:
@@ -332,13 +342,31 @@ def _message_reaction_keys(event: TraceEvent) -> set[str]:
     return keys
 
 
-def _reaction_summaries(reactions: list[TraceEvent]) -> dict[str, str]:
+def _message_reaction_aliases(events: list[TraceEvent]) -> dict[str, str]:
+    """Map every durable/platform message id to one canonical reaction key."""
+    aliases: dict[str, str] = {}
+    for event in events:
+        if event.type != "message":
+            continue
+        keys = _message_reaction_keys(event)
+        if not keys:
+            continue
+        canonical = str(event.event_id or "") or sorted(keys)[0]
+        for key in keys:
+            aliases[key] = canonical
+    return aliases
+
+
+def _reaction_summaries(
+    reactions: list[TraceEvent],
+    target_aliases: Optional[dict[str, str]] = None,
+) -> dict[str, str]:
     """Project reaction state compactly; raw actor/platform ids never render."""
     state: dict[str, dict[str, dict[str, bool]]] = {}
     aggregate: dict[str, dict[str, int]] = {}
     for event in sorted(reactions, key=lambda e: e.ts or ""):
         md = _meta(event)
-        target = _reaction_target_key(event)
+        target = _reaction_target_key(event, target_aliases)
         emoji = md.get("emoji") if isinstance(md.get("emoji"), dict) else {}
         emoji_key = str(emoji.get("key") or emoji.get("unicode") or emoji.get("name") or "")
         if not target or not emoji_key:
@@ -460,7 +488,8 @@ def assemble_messages(
     declared_room = any(bool(_meta(e).get("room_mode")) for e in events)
     is_room = bool(room_mode) if room_mode is not None else (declared_room or len(human_keys) > 1)
     speaker_labels = _speaker_labels(events) if is_room else {}
-    reaction_summary = _reaction_summaries(reaction_events)
+    reaction_aliases = _message_reaction_aliases(events)
+    reaction_summary = _reaction_summaries(reaction_events, reaction_aliases)
 
     out: list[dict[str, Any]] = []
     for event in events:
@@ -493,9 +522,13 @@ def assemble_messages(
                 label = speaker_labels.get(_actor_key(event), "")
                 if label:
                     content = f"{label}: {content}" if content else f"{label}:"
+            reaction_keys = {
+                reaction_aliases.get(key, key)
+                for key in _message_reaction_keys(event)
+            }
             reaction_bits = [
                 reaction_summary[key]
-                for key in sorted(_message_reaction_keys(event))
+                for key in sorted(reaction_keys)
                 if key in reaction_summary
             ]
             if reaction_bits:

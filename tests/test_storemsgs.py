@@ -236,6 +236,32 @@ def test_identity_resumes_via_store(store_db, tmp_path, monkeypatch):
     assert resolved.session.id == "ses_synced"
 
 
+def test_identity_explicit_workspace_ignores_ambient_store(tmp_path, monkeypatch):
+    """An explicit workspace must not resume through the env workspace's store.db."""
+    from agents_workspace import Host
+
+    monkeypatch.delenv("AGENTS_STORE_DB", raising=False)
+    env_host = Host(dir=tmp_path / "envhost")
+    ambient_ws = env_host.create("ambient")
+    conn = connect(str(ambient_ws.store_db))
+    _domain(conn)
+    _msg(conn, "ses_ambient", "2026-11-22T10:00:00Z", "user", "ambient", seq=1,
+         user="telegram:42")
+    conn.close()
+    monkeypatch.setenv("AGENTS_HOST_DIR", str(env_host.dir))
+    monkeypatch.setenv("AGENTS_WORKSPACE", "ambient")
+
+    isolated_ws = Host(dir=tmp_path / "isohost").create("isolated")
+    from agents_traces.identity import IdentityStore
+
+    store = IdentityStore(workspace=isolated_ws)
+    resolved = store.resolve(channel="telegram", user="42",
+                             trace_lookup=lambda **kw: None,
+                             max_idle_hours=0.0)
+    assert resolved.session.id != "ses_ambient"
+    assert resolved.session.id.startswith("ses_")
+
+
 def test_session_events_order_across_days(tmp_path):
     """Multi-day session: ``get_events_for_session`` (production code,
     not an in-test ``reversed()``) replays the oldest day first — the

@@ -85,6 +85,12 @@ class TraceStore:
         with open(file_path, "a", encoding="utf-8") as f:
             f.write(line)
 
+    def append_replicated_events(self, rows: Iterable[dict], *, key_cap: int = 10_000):
+        """Append inbound replicated rows through the batch dedupe boundary."""
+        from .replication import append_replicated_events
+
+        return append_replicated_events(rows, self, key_cap=key_cap)
+
     def list_trace_files(
         self,
         days: Optional[int] = None,

@@ -200,6 +200,7 @@ def find_latest_session(
     user: str = "",
     alias: str = "",
     max_idle_hours: float = 0.0,
+    traces_dir: Optional[Path] = None,
 ) -> Optional[str]:
     """Resume from the synced projection: newest session whose live msgs
     carry ``msg:user`` matching the alias (or raw user when unaliased).
@@ -207,7 +208,7 @@ def find_latest_session(
     Mirrors ``TraceStore.find_latest_session`` for hosts whose local
     traces are empty (store.db arrived without the peer's jsonl).
     """
-    path = db_path()
+    path = db_path(traces_dir)
     if path is None:
         return None
     conn = _connect(path)

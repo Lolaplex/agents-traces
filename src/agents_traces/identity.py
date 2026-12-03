@@ -504,9 +504,13 @@ class IdentityStore:
             try:
                 from .storemsgs import find_latest_session
 
+                traces_dir = getattr(self.ws, "traces", None)
+                if traces_dir is None and getattr(self.ws, "dir", None):
+                    traces_dir = Path(self.ws.dir) / "traces"
                 sid = find_latest_session(
                     user=str(user), alias=alias,
-                    max_idle_hours=max_idle_hours)
+                    max_idle_hours=max_idle_hours,
+                    traces_dir=traces_dir)
             except Exception:
                 sid = None
         if not sid:
