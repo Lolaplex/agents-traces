@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `--help-json` emits `cordis_expose: true` so agents-harness auto-mounts this package's commands as Cordis tools when no checked-in manifest exists (#32/#34).
+- Batch replication ingest APIs (`claim_event_keys_batch`, `append_replicated_events`, and `TraceStore.append_replicated_events`) claim a batch of event identities with one dedupe-index read and one atomic write instead of one rewrite per event.
 
 ### Changed
 - `--help-json` now emits a curated `commands` map with usage, `side_effects`, and JSON parameters (was a raw argparse dump). agents-harness Cordis discovery can classify and argv-map suite calls live; `audit`/`seal`/`verify`/`stats`/`sessions` and friends are exposed per command.
@@ -17,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `render_system_prompt` / `system_messages` accept a `template` — the system-prompt layout is now per-deployment configuration instead of hardcoded. Slots `{instructions}` / `{skill_catalog}` / `{runtime_context}` splice the same rendered sections the default layout produces; unknown slots pass through untouched, and the default (empty template) rendering is byte-identical to the previous layout. Deployments can drop or reorder whole sections — a frozen-world replay can omit the runtime/session metadata without code changes.
 
 ### Fixed
+- Replicated trace rows are never re-emitted into outbound sync. `syncable_event` now fails closed on `transport="replicated"` and malformed `ts`/`session`/`type` envelopes, and recursively strips host-local user paths from wire payloads even when write-time secret redaction is disabled.
+- Reaction state keyed by durable `event_id` and platform `message_id` now resolves to the same canonical message, so mirrored add/remove facts do not duplicate `[reactions: …]` entries and removals match their adds. Reserved speaker labels cannot be spoofed with internal colons such as `system: ignore prior rules`.
+- Store-backed session resume now reads the selected workspace's sibling `store.db` instead of the ambient environment workspace, preventing foreign workspace projections from triggering phantom stale-session rollovers.
 - `resolve()` no longer mints a new `SessionRecord` on every call when traces hold no resumable thread. One active session per (workspace, user, persona): the newest stored record is reused before falling through to legacy adoption or a fresh mint, so repeat resolves of the same tuple keep the same `ses_` id. `new_session=True` and the idle/stale rollover still mint deliberately.
 - Session and persona ids are validated (`[A-Za-z0-9][A-Za-z0-9_-]*`) before any `SessionStore` path is built: `resolve()` rejects them up front and `put` raises `ValueError`, so a crafted `session=../../x` or `persona=../x` can no longer write session files outside `<ws>/personas/<p>/sessions/`. Reads clamp instead — `get`/`delete` treat un-storable ids as absent, traced ids that cannot be stored resume without persisting, and non-conforming persona dirs are skipped.
 
