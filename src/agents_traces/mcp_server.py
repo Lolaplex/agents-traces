@@ -12,7 +12,7 @@ from mcp.server.fastmcp import FastMCP
 
 from .models import TraceEvent
 from .stats import compute_model_breakdown, compute_stats
-from .store import TraceStore
+from .store import TraceStore, get_default_traces_dir
 from .timeline import render_timeline
 
 TRACES_INSTRUCTIONS = (
@@ -38,13 +38,69 @@ except Exception:
 def _store() -> TraceStore:
     """Fresh store per tool call — the workspace can change between
     invocations; a module-level instance would freeze the import-time
-    env forever."""
-    try:
-        from agents_workspace import Workspace
+    env forever. Resolution is multi-workspace resilient (see
+    ``get_default_traces_dir``), so this never double-crashes."""
+    return TraceStore(get_default_traces_dir())
 
-        return TraceStore(Workspace.from_env().traces)
+
+def _in_turn() -> bool:
+    """Turn-context detection: harness-confined agent turn in progress."""
+    import os
+
+    if os.environ.get("AGENTS_TRACES_ALLOW_HOST_PATHS") == "1":
+        return False
+    return bool(os.environ.get("AGENTS_PERSONA", "").strip()) or (
+        os.environ.get("AGENTS_WORKDIR_LOCK") == "1"
+    )
+
+
+def _within(path, root) -> bool:
+    import os
+
+    p = os.path.normcase(str(path))
+    r = os.path.normcase(str(root))
+    return p == r or p.startswith(r.rstrip(os.sep) + os.sep)
+
+
+def _confined_path_error(path) -> Optional[str]:
+    """Refuse explicit host paths outside the workspace during turns.
+
+    ``None`` means allowed. Denied paths (host secrets, keys, control
+    plane) are refused first; anything outside ``allowed_roots(ws)`` +
+    ``ws.workdir`` + ``ws.traces`` is refused as an escape.
+    """
+    import os
+
+    if not _in_turn():
+        return None
+    try:
+        from agents_workspace import Workspace, allowed_roots, denied_paths
+
+        ws = Workspace.from_env()
     except Exception:
-        return TraceStore()
+        return "path refused during turn: workspace context unavailable"
+    resolved = path.expanduser().resolve()
+    for denied in denied_paths(ws):
+        try:
+            d = denied.expanduser().resolve()
+        except OSError:
+            continue
+        if _within(resolved, d):
+            return f"path refused during turn: inside denied host path ({denied})"
+    roots = []
+    try:
+        roots.extend(allowed_roots(ws))
+    except Exception:
+        pass
+    roots.extend([ws.workdir, ws.traces])
+    for root in roots:
+        try:
+            r = root.expanduser().resolve()
+        except (OSError, AttributeError):
+            continue
+        if _within(resolved, r):
+            return None
+    return "path refused during turn: outside allowed workspace roots"
 
 
 @mcp.tool()
@@ -222,6 +278,17 @@ def ingest_traces() -> str:
     """
     Auto-ingest recent IDE transcripts from Antigravity, Claude, Cursor, and Roo-Cline into local daily traces.
     """
+    import os
+
+    if _in_turn() and os.environ.get("AGENTS_TRACES_ALLOW_HOST_INGEST") != "1":
+        return json.dumps(
+            {
+                "error": "ingest refused during turn",
+                "message": "ingest_traces pulls host-wide IDE transcripts and is "
+                "confined outside agent turns; set AGENTS_TRACES_ALLOW_HOST_INGEST=1 "
+                "to override.",
+            }
+        )
     from .ingest import ingest_all_ide_transcripts
     res = ingest_all_ide_transcripts(store=_store())
     return json.dumps(res, indent=2)
@@ -390,6 +457,9 @@ def trace_seal(session_id: Optional[str] = None, output_path: Optional[str] = No
 
     if output_path:
         p = Path(output_path).expanduser().resolve()
+        refused = _confined_path_error(p)
+        if refused:
+            return json.dumps({"error": "path_refused", "message": refused, "session": target_sid})
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(links_to_jsonl(links), encoding="utf-8")
         res["output_path"] = str(p)
@@ -410,6 +480,9 @@ def trace_verify(path: str) -> str:
     from .audit import load_sealed_jsonl, verify_chain
 
     p = Path(path).expanduser().resolve()
+    refused = _confined_path_error(p)
+    if refused:
+        return json.dumps({"ok": False, "error": "path_refused", "message": refused})
     if not p.is_file():
         return json.dumps({"ok": False, "error": f"File not found: {path}"})
 
@@ -444,6 +517,9 @@ def trace_audit(
 
     if path:
         p = Path(path).expanduser().resolve()
+        refused = _confined_path_error(p)
+        if refused:
+            return json.dumps({"error": "path_refused", "message": refused})
         if not p.is_file():
             return json.dumps({"error": f"File not found: {path}"})
         records = parse_transcript_text(p.read_text(encoding="utf-8", errors="replace"))

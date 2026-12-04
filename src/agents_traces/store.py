@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import Generator, Iterable, List, Optional, Sequence, Set
 
 try:
-    from agents_workspace import Workspace
+    from agents_workspace import Host, Workspace
 except ImportError:
+    Host = None  # type: ignore[assignment]
     Workspace = None  # type: ignore[assignment]
 
 from .models import TraceEvent, normalize_epistemic_fields
@@ -18,14 +19,29 @@ from .redact import Redactor, default_redactor
 
 
 def get_default_traces_dir() -> Path:
-    """Workspace traces dir (<ws>/traces, AGENTS_TRACES_DIR overrides)."""
-    if Workspace is not None:
-        return Workspace.from_env().traces
+    """Workspace traces dir (<ws>/traces, AGENTS_TRACES_DIR overrides).
+
+    Multi-workspace resilient: without an explicit workspace binding
+    (``AGENTS_WORKSPACE`` / ``AGENTS_WORKSPACE_ROOT``), the host entry
+    workspace is resolved deterministically instead of crashing when no
+    ``default`` workspace exists or ``default_workspace`` is stale.
+    """
     raw = os.environ.get("AGENTS_TRACES_DIR", "").strip()
     if raw:
         return Path(raw).expanduser().resolve()
-    host = os.environ.get("AGENTS_HOST_DIR", "").strip()
-    base = Path(host).expanduser() if host else Path.home() / ".agents"
+    if Workspace is not None and Host is not None:
+        explicit = os.environ.get("AGENTS_WORKSPACE", "").strip() or os.environ.get(
+            "AGENTS_WORKSPACE_ROOT", ""
+        ).strip()
+        if explicit:
+            # Fail-closed: an explicit binding must resolve or raise.
+            return Workspace.from_env().traces
+        host = Host.from_env()
+        if Workspace._is_legacy_root(host.dir):
+            return host.dir / "traces"
+        return host.resolve_entry_workspace().traces
+    host_env = os.environ.get("AGENTS_HOST_DIR", "").strip()
+    base = Path(host_env).expanduser() if host_env else Path.home() / ".agents"
     return base / "traces"
 
 
