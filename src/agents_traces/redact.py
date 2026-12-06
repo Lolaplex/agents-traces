@@ -111,7 +111,7 @@ _PEM = re.compile(
     re.DOTALL,
 )
 _URL_USERINFO = re.compile(
-    r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^\s/:@]*:)([^\s/@]+)(@)"
+    r"(\b[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s/:@]+:)([^\s/@]+)(@)"
 )
 _AUTH = re.compile(
     r"(?i)(\b(?:proxy-)?authorization\b\s*[:=]\s*[\"']?\s*)"
@@ -132,19 +132,25 @@ _COLON = re.compile(
     r"(?<![A-Za-z0-9_])(?P<key>[A-Za-z][A-Za-z0-9_\-]{0,80})(?P<sep>\s*:\s*)"
     r"(?:(?P<q>[\"'])(?P<qval>(?:\\.|(?!(?P=q)).)*)(?P=q)|(?P<val>[^\s\"',;&]+))"
 )
+_ASSIGN_HEAD = re.compile(
+    r"(?<![A-Za-z0-9_])(?P<key>[A-Za-z][A-Za-z0-9_\-]{0,80})(?P<sep>\s*=\s*)"
+)
+_COLON_HEAD = re.compile(
+    r"(?<![A-Za-z0-9_])(?P<key>[A-Za-z][A-Za-z0-9_\-]{0,80})(?P<sep>\s*:\s*)"
+)
+
+_SK_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])sk-(?:ant-api\d{2}-|ant-|proj-|or-v\d+-|live-)?"
+    r"(?:(?=[A-Za-z0-9_]{20,}(?![A-Za-z0-9_-]))[A-Za-z0-9_]+"
+    r"|(?=[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-]))[A-Za-z_-]*[0-9][A-Za-z0-9_-]*)"
+    r"(?![A-Za-z0-9_-])"
+)
 
 # (pattern, require a digit somewhere in the match).
-# Variable-length prefixes keep the digit gate so ``sk-implementation-details``
-# stays. Fixed-prefix and fixed-length shapes do not: ``ghp_`` plus 36
-# letters is still a token.
+# The sk- regex carries its own digit gate. Fixed-prefix and fixed-length
+# shapes do not: ``ghp_`` plus 36 letters is still a token.
 _TOKEN_SPECS: tuple[tuple[re.Pattern[str], bool], ...] = (
-    (
-        re.compile(
-            r"(?<![A-Za-z0-9])sk-(?:proj-|ant-api\d+-|ant-|live-)?"
-            r"[A-Za-z0-9][A-Za-z0-9_\-]{19,}(?![A-Za-z0-9_\-])"
-        ),
-        True,
-    ),
+    (_SK_TOKEN_RE, False),
     (
         re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])"),
         True,
@@ -493,8 +499,9 @@ def _sub_extra(pattern: Any, text: str, replacement: str) -> str:
     an edge is still seen. A match that reaches the window end, or is longer
     than the overlap, is re-matched with ``pattern.match(text, start)`` and
     the true end is kept. Truncated slices are not stored. One span per start.
-    If that re-match times out, the span still runs from the start through
-    the end of the current window.
+    A window or completion timeout fails closed through the end of the text.
+    Once a match covers later text, the next window starts after that covered
+    end instead of scanning the same suffix again.
     """
     if not text:
         return text
@@ -504,23 +511,32 @@ def _sub_extra(pattern: Any, text: str, replacement: str) -> str:
     found: dict[int, int] = {}
     n = len(text)
     win = 0
+    max_end = 0
+    timed_out = False
     while win < n:
         end = min(n, win + _EXTRA_CHUNK)
+        next_win = win + step
+        covered_max_end = next_win
         chunk = text[win:end]
         try:
-            matches = list(_finditer(pattern, chunk))
+            iterable = _finditer(pattern, chunk)
+            if iterable is None:
+                raise TimeoutError("redaction pattern timed out")
+            matches = list(iterable)
         except Exception as exc:
             if _is_timeout(exc):
-                if end == n:
-                    break
-                win += step
-                continue
+                previous = found.get(win)
+                if previous is None or n > previous:
+                    found[win] = n
+                break
             raise
         for match in matches:
             if match.end() <= match.start():
                 continue
             abs_start = win + match.start()
             abs_end = win + match.end()
+            if abs_start < max_end:
+                continue
             touches_end = end < n and match.end() == len(chunk)
             too_long = (match.end() - match.start()) > _EXTRA_OVERLAP
             if touches_end or too_long:
@@ -529,11 +545,11 @@ def _sub_extra(pattern: Any, text: str, replacement: str) -> str:
                 except Exception as exc:
                     if not _is_timeout(exc):
                         raise
-                    abs_end = max(abs_end, end)
                     previous = found.get(abs_start)
-                    if previous is None or abs_end > previous:
-                        found[abs_start] = abs_end
-                    continue
+                    if previous is None or n > previous:
+                        found[abs_start] = n
+                    timed_out = True
+                    break
                 if full is not None and full.end() > abs_start:
                     abs_end = full.end()
                 elif touches_end:
@@ -541,21 +557,30 @@ def _sub_extra(pattern: Any, text: str, replacement: str) -> str:
             previous = found.get(abs_start)
             if previous is None or abs_end > previous:
                 found[abs_start] = abs_end
-        if end == n:
+            if abs_end > max_end:
+                max_end = abs_end
+            if abs_start <= covered_max_end and abs_end > covered_max_end:
+                covered_max_end = abs_end
+        if timed_out or end == n:
             break
-        win += step
+        win = max(next_win, covered_max_end)
     if not found:
         return text
+    merged: list[tuple[int, int]] = []
+    for span_start, span_end in sorted(found.items()):
+        if span_end <= span_start:
+            continue
+        if merged and span_start < merged[-1][1]:
+            if span_end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], span_end)
+            continue
+        merged.append((span_start, span_end))
     parts: list[str] = []
     prev = 0
-    last_end = 0
-    for span_start, span_end in sorted(found.items()):
-        if span_end <= span_start or span_start < last_end:
-            continue
+    for span_start, span_end in merged:
         parts.append(text[prev:span_start])
         parts.append(replacement)
         prev = span_end
-        last_end = span_end
     parts.append(text[prev:])
     return "".join(parts)
 
@@ -616,6 +641,14 @@ def _key_class(key: str) -> str:
     if _env_marked_secret(raw):
         return "token"
     return ""
+
+
+def _has_actionable_pair_key(text: str, pattern: re.Pattern[str]) -> bool:
+    """True when a key-shaped prefix can change the full assignment parse."""
+    for match in pattern.finditer(text):
+        if _key_class(match.group("key")):
+            return True
+    return False
 
 
 def _looks_credential(value: str) -> bool:
@@ -841,14 +874,17 @@ class Redactor:
         out = text
         if triggered:
             out = _PEM.sub(self.replacement, out)
-            out = _URL_USERINFO.sub(self._sub_url, out)
+            if "://" in text and "@" in text:
+                out = _URL_USERINFO.sub(self._sub_url, out)
             out = _AUTH.sub(self._sub_auth, out)
             out = _BEARER.sub(self._sub_bearer, out)
             for pattern, require_digit in _TOKEN_SPECS:
                 out = self._sub_token(pattern, require_digit, out)
             out = self._apply_pairs(out, _JSON_PAIR)
-            out = self._apply_pairs(out, _ASSIGN)
-            out = self._apply_pairs(out, _COLON)
+            if _has_actionable_pair_key(out, _ASSIGN_HEAD):
+                out = self._apply_pairs(out, _ASSIGN)
+            if _has_actionable_pair_key(out, _COLON_HEAD):
+                out = self._apply_pairs(out, _COLON)
         for pattern in extras:
             out = _sub_extra(pattern, out, self.replacement)
         return out
