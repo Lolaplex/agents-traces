@@ -1,6 +1,7 @@
 """Secrets are removed before any trace byte is written."""
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -356,7 +357,7 @@ def test_quantified_alternation_is_skipped():
     assert "(a|aa)+" not in out
 
 
-def test_regex_timeout_leaves_text(monkeypatch: pytest.MonkeyPatch):
+def test_regex_timeout_fails_closed_through_eof(monkeypatch: pytest.MonkeyPatch):
     from agents_traces import redact as redact_mod
 
     class _Pattern:
@@ -376,7 +377,53 @@ def test_regex_timeout_leaves_text(monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr(redact_mod, "_regex_mod", _Mod)
     redactor = Redactor(use_env=False, extra_patterns=[r"widget-\d{6}"])
-    assert redactor.redact_text("widget-123456") == "widget-123456"
+    tail_secret = "widget-123456"
+    text = ("x" * (redact_mod._EXTRA_CHUNK + 500)) + tail_secret
+    assert len(text) > redact_mod._EXTRA_CHUNK
+    out = redactor.redact_text(text)
+    assert out == REDACTED
+    assert tail_secret not in out
+
+
+def test_match_completion_timeout_redacts_match_start_through_eof(monkeypatch: pytest.MonkeyPatch):
+    from agents_traces import redact as redact_mod
+
+    class _Match:
+        def __init__(self, end: int):
+            self._end = end
+
+        def start(self) -> int:
+            return 10
+
+        def end(self) -> int:
+            return self._end
+
+    def fake_finditer(pattern, chunk):
+        return [_Match(len(chunk))]
+
+    def fake_match_at(pattern, text, pos):
+        raise TimeoutError("slow")
+
+    monkeypatch.setattr(redact_mod, "_finditer", fake_finditer)
+    monkeypatch.setattr(redact_mod, "_match_at", fake_match_at)
+    redactor = Redactor(use_env=False, extra_patterns=[r"widget-\d{6}"])
+    tail_secret = "widget-123456"
+    text = ("0123456789" + ("x" * redact_mod._EXTRA_CHUNK) + tail_secret)
+    out = redactor.redact_text(text)
+    assert out == "0123456789" + REDACTED
+    assert tail_secret not in out
+
+
+def test_none_window_scan_fails_closed_through_eof(monkeypatch: pytest.MonkeyPatch):
+    from agents_traces import redact as redact_mod
+
+    monkeypatch.setattr(redact_mod, "_finditer", lambda pattern, chunk: None)
+    redactor = Redactor(use_env=False, extra_patterns=[r"widget-\d{6}"])
+    tail_secret = "widget-123456"
+    text = ("x" * (redact_mod._EXTRA_CHUNK * 2)) + tail_secret
+    out = redactor.redact_text(text)
+    assert out == REDACTED
+    assert tail_secret not in out
 
 
 def test_nested_token_field(tmp_path: Path):
@@ -393,3 +440,60 @@ def test_nested_token_field(tmp_path: Path):
     assert "nested-secret-value" not in raw
     assert "bearer" in raw
     assert "fetch" in raw
+
+
+def test_sk_token_canonical_parity():
+    redactor = Redactor(use_env=False)
+    positives = [
+        "sk-1234567890",
+        "sk-abcdefghijklmnopqrstuvwxyz",
+        "sk-ant-api03-abcdefghijklmnopqrstuvwxyz",
+        "sk-proj-ab12cd34ef56gh78zz90",
+        "sk-or-v1-0123456789abcdef0123456789abcdef",
+    ]
+    for token in positives:
+        assert redactor.redact_text(f"pre {token} post") == f"pre {REDACTED} post"
+
+    negatives = [
+        "sk-implementation-details",
+        "sk-implementation",
+        "sk-short",
+    ]
+    for token in negatives:
+        assert redactor.redact_text(f"pre {token} post") == f"pre {token} post"
+
+
+def test_pathological_builtin_inputs_finish_fast():
+    redactor = Redactor(use_env=False)
+    samples = [
+        "a" * 80_000,
+        "http://" * 10_000,
+        "a:b@" * 10_000,
+    ]
+    for sample in samples:
+        started = time.perf_counter()
+        redactor.redact_text(sample)
+        elapsed = time.perf_counter() - started
+        assert elapsed < 0.5
+
+
+def test_long_extra_pattern_input_scales_linearly():
+    redactor = Redactor(use_env=False, extra_patterns=[r"[a-z]+"])
+    text = "a" * 80_000
+    started = time.perf_counter()
+    out = redactor.redact_text(text)
+    elapsed = time.perf_counter() - started
+    assert out == REDACTED
+    assert elapsed < 0.5
+
+
+def test_chunk_edge_non_match_does_not_wipe_trace():
+    from agents_traces import redact as redact_mod
+
+    # A $-anchored pattern matches the synthetic window edge in chunk 0,
+    # then legitimately returns None when re-matched against full text.
+    redactor = Redactor(use_env=False, extra_patterns=[r"marker$"])
+    pad = "x" * (redact_mod._EXTRA_CHUNK - len("marker"))
+    text = pad + "marker" + " safe-tail-must-stay"
+    out = redactor.redact_text(text)
+    assert out == text
