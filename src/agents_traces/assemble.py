@@ -16,7 +16,7 @@ from typing import Any, Optional
 
 from .content import content_sha256, load_retained
 from .identity import alias_id, legacy_session_id
-from .models import TraceEvent, normalize_epistemic_fields
+from .models import TraceEvent, normalize_epistemic_fields, now_utc_iso
 from .prompt import HISTORY_CHARS, PREVIEW_CHARS, collapse_old_stdio, preview_text, stamp_content
 from .store import TraceStore
 
@@ -616,6 +616,7 @@ def record_message(
     origin_class: str = "",
     transport: str = "",
     sync_scope: str = "",
+    ts: str = "",
 ) -> TraceEvent:
     """Append one chat turn. Provenance of who engaged lives on the event.
 
@@ -661,6 +662,7 @@ def record_message(
     event = TraceEvent(
         session=session,
         type="message",
+        ts=ts or now_utc_iso(),
         origin=origin,
         origin_class=origin_class or None,
         producer=producer or None,

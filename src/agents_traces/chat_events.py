@@ -105,6 +105,7 @@ def record_chat_message(
     producer: str = "",
     sync_scope: str = "none",
     natural_key: str = "",
+    ts: str = "",
 ) -> TraceEvent:
     """Append a schema-tagged chat turn while preserving legacy readers."""
     conv, conv_dict = _conversation_parts(conversation, platform, space_id, channel_id, thread_id)
@@ -161,6 +162,7 @@ def record_chat_message(
         producer=producer,
         sync_scope=sync_scope,
         natural_key=natural_key,
+        ts=ts,
     )
 
 
