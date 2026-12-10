@@ -562,9 +562,17 @@ class IdentityStore:
         max_idle_hours: float = 4.0,
         trace_lookup: Optional[Callable[..., Optional[str]]] = None,
     ) -> Resolved:
-        """Map channel handle (+ optional session) onto one person + thread."""
+        """Map channel handle (+ optional session) onto one person + thread.
+
+        A ``conversation`` key is a durable-room claim: room sessions never
+        roll over on idle — every participant resolves the same record —
+        because a room's context is shared, not per-interaction. ``/new``
+        remains the only rollover (`new_session` mints a replacement bound
+        to the same conversation key)."""
         alias = alias_id(channel, user) if (channel and str(user).strip()) else ""
         conversation = conversation_key(conversation)
+        if conversation:
+            max_idle_hours = 0.0
         if not alias and not user_id and not session:
             raise ValueError("channel+user, user_id, or session is required")
 

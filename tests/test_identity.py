@@ -123,6 +123,63 @@ def test_stale_traced_session_rolls_over_to_fresh():
         assert resolved.session.id.startswith("ses_")
 
 
+def test_conversation_session_never_rolls_over_on_idle(tmp_path, monkeypatch):
+    # A room session is durable: idle age is not a rollover trigger —
+    # the conversation key is the session's identity, so a returning
+    # participant lands on the same record days later.
+    from datetime import datetime, timezone, timedelta
+    from agents_traces.models import TraceEvent
+
+    from agents_workspace import Host
+
+    host = tmp_path / "host"
+    monkeypatch.setenv("AGENTS_HOST_DIR", str(host))
+    ws = Host.open(host).create("demo")
+    traces = tmp_path / "traces"
+    store = TraceStore(traces_dir=traces)
+    old = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat().replace("+00:00", "Z")
+    store.append(
+        TraceEvent(
+            session="ses_room",
+            type="message",
+            ts=old,
+            metadata={
+                "role": "user", "content": "hi", "channel": "discord",
+                "user": "alice", "conversation": "discord:g1:c1",
+            },
+        )
+    )
+    ident = IdentityStore(workspace=ws)
+    resolved = ident.resolve(
+        channel="discord",
+        user="bob",
+        conversation="discord:g1:c1",
+        trace_lookup=store.find_latest_session,
+    )
+    assert resolved.session.id == "ses_room"
+
+
+def test_conversation_new_session_mints_room_replacement(tmp_path, monkeypatch):
+    # /new in a room mints a fresh session still bound to the same
+    # conversation — rollover is a conscious act, not an idle accident.
+    from agents_workspace import Host
+
+    host = tmp_path / "host"
+    monkeypatch.setenv("AGENTS_HOST_DIR", str(host))
+    ws = Host.open(host).create("demo")
+    ident = IdentityStore(workspace=ws)
+    conv = "discord:g1:c1"
+    a = ident.resolve(channel="discord", user="alice", conversation=conv)
+    b = ident.resolve(channel="discord", user="alice",
+                      conversation=conv, new_session=True)
+    assert a.session.id != b.session.id
+    assert b.session.conversation == conv
+    # and the room stays shared: the next participant resolves the
+    # newest room record, not their own private thread.
+    c = ident.resolve(channel="discord", user="carol", conversation=conv)
+    assert c.session.id == b.session.id
+
+
 def test_recent_traced_session_across_midnight_does_not_rollover():
     from datetime import datetime, timezone, timedelta
     from agents_traces.models import TraceEvent
@@ -287,4 +344,3 @@ def test_identity_and_session_store_standalone_without_agents_workspace(tmp_path
     assert resolved.user.id.startswith("u_")
     assert resolved.session.persona == "default"
     assert (host / "personas" / "default" / "sessions" / f"{resolved.session.id}.json").is_file()
-
