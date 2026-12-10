@@ -52,7 +52,9 @@ def test_sync_host_rules_and_always_on(monkeypatch):
         monkeypatch.setattr(Path, "home", lambda: fake_home)
         rules = sync_mod.sync_host_rules()
         assert any("agents-traces.mdc" in r for r in rules)
-        mdc = host_dir / "workspaces" / "default" / "rules" / "agents-traces.mdc"
+        matches = list((host_dir / "workspaces").glob("*/rules/agents-traces.mdc"))
+        assert matches, f"expected agents-traces.mdc under {host_dir / 'workspaces'}"
+        mdc = matches[0]
         assert mdc.is_file()
         assert "alwaysApply: true" in mdc.read_text(encoding="utf-8")
 

@@ -436,19 +436,45 @@ def assemble_messages(
     scanned_events = list(target.iter_events(files=files, session_id=session))
     all_events = [e for e in scanned_events if e.type in wanted]
     reaction_events = [e for e in scanned_events if e.type == "chat_reaction"]
+    rollover_events = [e for e in scanned_events if e.type == "rollover"]
     if len(all_events) < limit and days is not None:
-        # Sparse recent history: widen only across files not yet scanned.
-        scanned = set(files)
-        all_files = target.list_trace_files()
-        extra_files = [f for f in all_files if f not in scanned]
-        if extra_files:
-            extra_events = list(target.iter_events(files=extra_files, session_id=session))
-            all_events.extend(e for e in extra_events if e.type in wanted)
-            reaction_events.extend(e for e in extra_events if e.type == "chat_reaction")
-        files = all_files
+        # Skip widening past `days` when the session's own metadata confirms it
+        # started inside the already-scanned window (avoids scanning months of
+        # older daily files on every fresh session).
+        skip_widen = False
+        if not scanned_events and store is None:
+            try:
+                from .identity import SessionStore
+                from datetime import timedelta, timezone
+
+                rec = SessionStore().get(session)
+                if rec is not None and rec.start_date:
+                    cutoff = (datetime.now(timezone.utc) - timedelta(days=max(0, days - 1))).strftime("%Y-%m-%d")
+                    if rec.start_date >= cutoff:
+                        skip_widen = True
+            except Exception:
+                skip_widen = False
+        if not skip_widen:
+            # Sparse recent history: widen only across files not yet scanned.
+            scanned = set(files)
+            all_files = target.list_trace_files()
+            extra_files = [f for f in all_files if f not in scanned]
+            if extra_files:
+                extra_events = list(target.iter_events(files=extra_files, session_id=session))
+                all_events.extend(e for e in extra_events if e.type in wanted)
+                reaction_events.extend(e for e in extra_events if e.type == "chat_reaction")
+                rollover_events.extend(e for e in extra_events if e.type == "rollover")
+            files = all_files
     if include_prev_session and len(all_events) < limit and store is None:
         try:
-            prev_sid = _prev_session_from_traces(session, target)
+            # Reuse rollover links already captured in our single pass above
+            # instead of re-scanning the entire trace directory a third time.
+            prev_sid = ""
+            for ev in rollover_events:
+                md = ev.metadata if isinstance(ev.metadata, dict) else {}
+                if md.get("prev_session"):
+                    prev_sid = str(md["prev_session"])
+                    break
             if prev_sid:
                 prev_events = [
                     e
