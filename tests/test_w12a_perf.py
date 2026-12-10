@@ -93,9 +93,25 @@ class TestW12AFastTraceScans(unittest.TestCase):
                 ident = IdentityStore()
                 first = ident.resolve(channel="web", user="u1", session="ses_known_1")
                 with patch.object(IdentityStore, "_user_id_from_traces", side_effect=AssertionError("should not scan traces")):
-                    second = ident.resolve(channel="web", user="u1", session="ses_known_1")
+                    with patch.object(IdentityStore, "save", side_effect=AssertionError("should not rewrite unchanged users.json")):
+                        second = ident.resolve(channel="web", user="u1", session="ses_known_1")
                 self.assertEqual(first.user.id, second.user.id)
                 self.assertEqual(second.session.id, "ses_known_1")
+
+    def test_assemble_reuses_scanned_rollover_without_extra_trace_scan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp) / "traces"
+            tdir.mkdir(parents=True)
+            store = TraceStore(traces_dir=tdir)
+            store.append(TraceEvent(session="ses_prev2", type="message", metadata={"role": "user", "content": "earlier"}))
+            store.append(TraceEvent(session="ses_cur2", type="rollover", metadata={"prev_session": "ses_prev2"}))
+            store.append(TraceEvent(session="ses_cur2", type="message", metadata={"role": "user", "content": "later"}))
+            with patch.dict(os.environ, {"AGENTS_TRACES_DIR": str(tdir)}, clear=False):
+                with patch("agents_traces.assemble._prev_session_from_traces", side_effect=AssertionError("should reuse scanned rollover")):
+                    msgs = assemble_messages("ses_cur2", include_prev_session=True)
+            self.assertEqual(len(msgs), 2)
+            self.assertIn("earlier", msgs[0]["content"])
+            self.assertIn("later", msgs[1]["content"])
 
 
 if __name__ == "__main__":

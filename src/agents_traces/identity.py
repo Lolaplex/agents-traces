@@ -533,11 +533,13 @@ class IdentityStore:
         except Exception:
             pass
 
-    def _user_id_from_traces(self, session_id: str) -> str:
+    def _user_id_from_traces(self, session_id: str, *, days: Optional[int] = None) -> str:
         try:
             from .store import TraceStore
 
-            for event in TraceStore().iter_events(session_id=session_id):
+            store = TraceStore()
+            files = store.list_trace_files(days=days) if days is not None else None
+            for event in store.iter_events(files=files, session_id=session_id):
                 md = event.metadata if isinstance(event.metadata, dict) else {}
                 uid = md.get("user_id")
                 if uid:
@@ -583,15 +585,19 @@ class IdentityStore:
         if session and session.lower() not in ("new", "new_session"):
             session = _valid_id(session, "session")
             existing = sessions.get(session)
-            trace_uid = (
-                ""
-                if (user_id or (existing is not None and existing.user))
-                else self._user_id_from_traces(session)
-            )
+            known_alias_user = self.find_by_alias(alias) if alias else None
+            if user_id or (existing is not None and existing.user):
+                trace_uid = ""
+            elif known_alias_user is not None:
+                trace_uid = self._user_id_from_traces(session, days=30)
+            else:
+                trace_uid = self._user_id_from_traces(session)
+            users_before = len(self._users)
             person = self._ensure_user(
                 alias=alias,
                 user_id=user_id or (existing.user if existing is not None else "") or trace_uid,
             )
+            users_dirty = len(self._users) != users_before or not self.path.exists()
             rec = existing or SessionRecord(
                 id=session,
                 user=person.id,
@@ -612,7 +618,9 @@ class IdentityStore:
                 sessions.put(rec)
             if alias and alias not in person.aliases:
                 person.aliases.append(alias)
-            self.save()
+                users_dirty = True
+            if users_dirty:
+                self.save()
             return Resolved(
                 user=person,
                 session=rec,

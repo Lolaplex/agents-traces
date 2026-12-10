@@ -83,6 +83,21 @@ def _msg_rows(conn, session_id: str) -> dict[str, dict]:
     return rows
 
 
+def _frame_rows(conn, session_id: str) -> dict[str, dict]:
+    rows: dict[str, dict] = {}
+    for e, a, v in conn.execute(
+        "SELECT e, a, v FROM v_current WHERE e IN ("
+        " SELECT e FROM v_current WHERE a = 'frame:session' AND v = ?)",
+        (session_id,),
+    ):
+        rows.setdefault(e, {})[a] = v
+    return rows
+
+
+def _retired_from_frames(frame_rows: dict[str, dict]) -> set[str]:
+    return {e for e, r in frame_rows.items() if r.get("frame:retired") == "true"}
+
+
 def _retired(conn, session_id: str) -> set[str]:
     """``frame:*`` entities of this session flagged ``frame:retired``."""
     return {
@@ -96,16 +111,16 @@ def _retired(conn, session_id: str) -> set[str]:
     }
 
 
-def _live(conn, session_id: str) -> list[dict]:
+def _live(conn, session_id: str, *, rows: Optional[dict[str, dict]] = None, retired: Optional[set[str]] = None) -> list[dict]:
     """Live ``msg:*`` rows of one session: not deleted, not superseded by
     a retired frame. Ordered ``(ts, ord, entity)`` like the projector."""
-    rows = _msg_rows(conn, session_id)
-    retired = _retired(conn, session_id)
+    msg_rows = _msg_rows(conn, session_id) if rows is None else rows
+    ret = _retired(conn, session_id) if retired is None else retired
     live = [
         r
-        for r in rows.values()
+        for r in msg_rows.values()
         if r.get("deleted") != "true"
-        and str(r.get("frame_id") or "") not in retired
+        and str(r.get("frame_id") or "") not in ret
         and str(r.get("text") or "").strip()
     ]
     ords = _entity_ords(conn, [r["e"] for r in live])
@@ -114,31 +129,26 @@ def _live(conn, session_id: str) -> list[dict]:
     )
 
 
-def _dead(conn, session_id: str) -> list[dict]:
+def _dead(conn, session_id: str, *, rows: Optional[dict[str, dict]] = None) -> list[dict]:
     """Tombstoned ``msg:*`` rows (``msg:deleted='true'``): the projection's
     record of turns a peer ``/undo``-ed or a frame covered, so a host
     holding the raw JSONL can suppress its own cached copies."""
+    msg_rows = _msg_rows(conn, session_id) if rows is None else rows
     return [
         r
-        for r in _msg_rows(conn, session_id).values()
+        for r in msg_rows.values()
         if r.get("deleted") == "true"
     ]
 
 
-def _frame_spans(conn, session_id: str) -> list[tuple[str, str]]:
+def _frame_spans(conn, session_id: str, *, frame_rows: Optional[dict[str, dict]] = None) -> list[tuple[str, str]]:
     """``(first_ts, last_ts)`` coverage of this session's ACTIVE frames.
 
     Retired frames are skipped: a newer frame superseded their span, and
     the rows they covered stay suppressed via ``msg:deleted`` anyway.
     """
-    rows: dict[str, dict] = {}
-    for e, a, v in conn.execute(
-        "SELECT e, a, v FROM v_current WHERE e IN ("
-        " SELECT e FROM v_current WHERE a = 'frame:session' AND v = ?)",
-        (session_id,),
-    ):
-        rows.setdefault(e, {})[a] = v
-    retired = _retired(conn, session_id)
+    rows = _frame_rows(conn, session_id) if frame_rows is None else frame_rows
+    retired = _retired_from_frames(rows)
     spans = []
     for e, r in rows.items():
         if e in retired:
@@ -162,6 +172,10 @@ def session_projection(session_id: str, *, traces_dir=None) -> dict:
     if conn is None:
         return empty
     try:
+        # Read msg:* and frame:* once per session instead of repeating v_current scans.
+        msg_rows = _msg_rows(conn, session_id)
+        frame_rows = _frame_rows(conn, session_id)
+        retired = _retired_from_frames(frame_rows)
         live = [
             {
                 "role": str(r.get("role") or "user"),
@@ -171,7 +185,7 @@ def session_projection(session_id: str, *, traces_dir=None) -> dict:
                 "user": str(r.get("user") or ""),
                 "host": str(r.get("host") or ""),
             }
-            for r in _live(conn, session_id)
+            for r in _live(conn, session_id, rows=msg_rows, retired=retired)
         ]
         dead = [
             {
@@ -179,10 +193,10 @@ def session_projection(session_id: str, *, traces_dir=None) -> dict:
                 "text": str(r.get("text") or ""),
                 "ts": str(r.get("ts") or ""),
             }
-            for r in _dead(conn, session_id)
+            for r in _dead(conn, session_id, rows=msg_rows)
         ]
         return {"live": live, "dead": dead,
-                "frames": _frame_spans(conn, session_id)}
+                "frames": _frame_spans(conn, session_id, frame_rows=frame_rows)}
     except Exception:
         return empty
     finally:
