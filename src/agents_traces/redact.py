@@ -1,18 +1,9 @@
 """Strip secrets before a trace line or content blob is written.
 
-Built-in patterns aim at credentials, not ordinary prose. A value is removed
-when it matches a known token shape, sits in an Authorization header, is the
-value of a secret key (``password``, ``api_key``, ``access_token``, …), or is
-assigned to an environment name that marks it secret (``GITHUB_TOKEN``,
-``OPENAI_API_KEY``, ``MAX_TOKENS`` is not one of those).
-
-The stored text keeps the surrounding words. The value becomes
-``[redacted]``. Digests are recomputed from that text so ``read_content``
-matches the bytes on disk.
-
-An unquoted assignment whose value is an ordinary dictionary word is left
-alone (``password: use a manager``). A value that is not prose
-(``hunter2``, a token) is still removed.
+The built-in credential engine is the canonical implementation in
+``agents_workspace.redact``. This module is the trace adapter: it owns the
+``AGENTS_TRACE_REDACT`` / ``AGENTS_TRACE_REDACT_EXTRA`` environment policy,
+trace-event recursion, and digest resynchronization after a payload changes.
 
 Extra patterns are regular expressions. Each match is replaced in full.
 The whole text is scanned in 8192-character windows that overlap by 4096.
@@ -34,10 +25,19 @@ import os
 import re
 from typing import Any, Optional, Sequence
 
+from agents_workspace.redact import REDACTED, Redaction, Redactor as _WorkspaceRedactor
+
 from .content import content_sha256
 from .models import TraceEvent
 
-REDACTED = "[redacted]"
+__all__ = [
+    "REDACTED",
+    "Redaction",
+    "Redactor",
+    "configure_redaction",
+    "default_redactor",
+]
+
 _MAX_EXTRA_PATTERN = 200
 # Windows only locate match starts. Overlap is how far the next window
 # reaches back; a match that hits the window edge is completed on the full text.
@@ -51,217 +51,6 @@ except ImportError:  # optional; stdlib re has no timeout
     _regex_mod = None
 
 _ENV_DISABLE = frozenset({"0", "false", "no", "off", "disabled"})
-_HARD_PARTS = frozenset(
-    {
-        "SECRET",
-        "PASSWORD",
-        "PASSWD",
-        "PASSPHRASE",
-        "PWD",
-        "APIKEY",
-        "CREDENTIAL",
-        "CREDENTIALS",
-    }
-)
-_COUNTER_PARTS = frozenset(
-    {
-        "COUNT",
-        "TOTAL",
-        "LIMIT",
-        "MAX",
-        "MIN",
-        "NUM",
-        "NUMBER",
-        "SIZE",
-        "LENGTH",
-        "USAGE",
-        "BUDGET",
-        "PERCENT",
-        "PCT",
-    }
-)
-# Whole value, including short ones. These names are the secret.
-_ANY_SUFFIXES = (
-    "password",
-    "passwd",
-    "passphrase",
-    "pwd",
-    "client_secret",
-    "private_key",
-    "session_secret",
-    "aws_secret_access_key",
-)
-# Explicit literals (quoted or dict values) always. Bare ``key=shortword`` stays.
-_TOKEN_SUFFIXES = (
-    "api_key",
-    "api_token",
-    "access_token",
-    "refresh_token",
-    "id_token",
-    "auth_token",
-    "aws_access_key_id",
-    "secret",
-    "token",
-)
-# Only when the value looks like a credential. ``authorization: enabled`` stays.
-_SHAPED_SUFFIXES = ("proxy_authorization", "authorization")
-
-_PEM = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-    re.DOTALL,
-)
-_URL_USERINFO = re.compile(
-    r"(\b[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s/:@]+:)([^\s/@]+)(@)"
-)
-_AUTH = re.compile(
-    r"(?i)(\b(?:proxy-)?authorization\b\s*[:=]\s*[\"']?\s*)"
-    r"(bearer|basic|token)(\s+)([A-Za-z0-9._~+/=-]{8,})"
-)
-_BEARER = re.compile(
-    r"(?i)(\bbearer\s+)([A-Za-z0-9._~+/=-]{24,})(?![A-Za-z0-9._~+/=-])"
-)
-_JSON_PAIR = re.compile(
-    r"(?P<q1>[\"'])(?P<key>[A-Za-z][A-Za-z0-9_\-]{0,80})(?P=q1)"
-    r"(?P<sep>\s*:\s*)(?P<q>[\"'])(?P<qval>(?:\\.|(?!(?P=q)).)*)(?P=q)"
-)
-_ASSIGN = re.compile(
-    r"(?<![A-Za-z0-9_])(?P<key>[A-Za-z][A-Za-z0-9_\-]{0,80})(?P<sep>\s*=\s*)"
-    r"(?:(?P<q>[\"'])(?P<qval>(?:\\.|(?!(?P=q)).)*)(?P=q)|(?P<val>[^\s\"',;&]+))"
-)
-_COLON = re.compile(
-    r"(?<![A-Za-z0-9_])(?P<key>[A-Za-z][A-Za-z0-9_\-]{0,80})(?P<sep>\s*:\s*)"
-    r"(?:(?P<q>[\"'])(?P<qval>(?:\\.|(?!(?P=q)).)*)(?P=q)|(?P<val>[^\s\"',;&]+))"
-)
-_ASSIGN_HEAD = re.compile(
-    r"(?<![A-Za-z0-9_])(?P<key>[A-Za-z][A-Za-z0-9_\-]{0,80})(?P<sep>\s*=\s*)"
-)
-_COLON_HEAD = re.compile(
-    r"(?<![A-Za-z0-9_])(?P<key>[A-Za-z][A-Za-z0-9_\-]{0,80})(?P<sep>\s*:\s*)"
-)
-
-_SK_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9])sk-(?:ant-api\d{2}-|ant-|proj-|or-v\d+-|live-)?"
-    r"(?:(?=[A-Za-z0-9_]{20,}(?![A-Za-z0-9_-]))[A-Za-z0-9_]+"
-    r"|(?=[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-]))[A-Za-z_-]*[0-9][A-Za-z0-9_-]*)"
-    r"(?![A-Za-z0-9_-])"
-)
-
-# (pattern, require a digit somewhere in the match).
-# The sk- regex carries its own digit gate. Fixed-prefix and fixed-length
-# shapes do not: ``ghp_`` plus 36 letters is still a token.
-_TOKEN_SPECS: tuple[tuple[re.Pattern[str], bool], ...] = (
-    (_SK_TOKEN_RE, False),
-    (
-        re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}(?![A-Za-z0-9_])"),
-        True,
-    ),
-    (
-        re.compile(r"(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{36}(?![A-Za-z0-9])"),
-        False,
-    ),
-    (
-        re.compile(r"(?<![A-Za-z0-9])glpat-[A-Za-z0-9_\-]{20,}(?![A-Za-z0-9_\-])"),
-        True,
-    ),
-    (
-        re.compile(r"(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])"),
-        True,
-    ),
-    (
-        re.compile(r"(?<![A-Za-z0-9])xapp-\d-[A-Za-z0-9-]{10,}(?![A-Za-z0-9-])"),
-        False,
-    ),
-    (
-        re.compile(
-            r"https://hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+"
-        ),
-        False,
-    ),
-    (
-        re.compile(r"(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z0-9])"),
-        False,
-    ),
-    (
-        re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_\-]{35}(?![A-Za-z0-9_\-])"),
-        False,
-    ),
-    (
-        re.compile(
-            r"(?<![A-Za-z0-9])[rs]k_(?:live|test)_[0-9A-Za-z]{16,}(?![A-Za-z0-9])"
-        ),
-        True,
-    ),
-    (
-        re.compile(r"(?<![A-Za-z0-9])hf_[A-Za-z0-9]{20,}(?![A-Za-z0-9])"),
-        True,
-    ),
-    (
-        re.compile(r"(?<![A-Za-z0-9])npm_[A-Za-z0-9]{36}(?![A-Za-z0-9])"),
-        False,
-    ),
-    (
-        re.compile(r"(?<![A-Za-z0-9])gsk_[A-Za-z0-9]{20,}(?![A-Za-z0-9])"),
-        True,
-    ),
-    (
-        re.compile(r"(?<![A-Za-z0-9])SG\.[A-Za-z0-9_\-]{22}\.[A-Za-z0-9_\-]{43}(?![A-Za-z0-9_\-])"),
-        False,
-    ),
-    (
-        re.compile(r"(?<![A-Za-z0-9])pypi-[A-Za-z0-9_\-]{16,}(?![A-Za-z0-9_\-])"),
-        True,
-    ),
-    (
-        re.compile(r"(?<![A-Za-z0-9])dop_v1_[a-f0-9]{32,}(?![a-f0-9])"),
-        False,
-    ),
-    (
-        re.compile(r"(?<![A-Za-z0-9])shpat_[a-fA-F0-9]{32}(?![a-fA-F0-9])"),
-        True,
-    ),
-    (
-        re.compile(r"(?<![A-Za-z0-9])ya29\.[0-9A-Za-z_\-]{20,}(?![A-Za-z0-9_\-])"),
-        True,
-    ),
-    (
-        re.compile(
-            r"(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}(?![A-Za-z0-9_])"
-        ),
-        True,
-    ),
-)
-
-_PREFIXES = (
-    "sk-",
-    "sk_",
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "ghr_",
-    "github_pat_",
-    "glpat-",
-    "xoxa-",
-    "xoxb-",
-    "xoxp-",
-    "xoxr-",
-    "xoxs-",
-    "xapp-",
-    "AKIA",
-    "ASIA",
-    "AIza",
-    "hf_",
-    "npm_",
-    "eyJ",
-    "SG.",
-    "pypi-",
-    "gsk_",
-    "dop_v1_",
-    "shpat_",
-    "ya29.",
-    "hooks.slack.com",
-    "-----BEGIN",
-)
 
 
 def _env_enabled() -> bool:
@@ -492,19 +281,34 @@ def _match_at(pattern: Any, text: str, pos: int) -> Any:
     return pattern.match(text, pos)
 
 
-def _sub_extra(pattern: Any, text: str, replacement: str) -> str:
-    """Replace every match of one extra pattern. Nothing past a window is left raw.
+def _merge_spans(spans: dict[int, int]) -> list[tuple[int, int]]:
+    merged: list[tuple[int, int]] = []
+    for span_start, span_end in sorted(spans.items()):
+        if span_end <= span_start:
+            continue
+        if merged and span_start < merged[-1][1]:
+            if span_end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], span_end)
+            continue
+        merged.append((span_start, span_end))
+    return merged
 
-    Windows of ``_EXTRA_CHUNK`` overlap by ``_EXTRA_OVERLAP`` so a start near
-    an edge is still seen. A match that reaches the window end, or is longer
-    than the overlap, is re-matched with ``pattern.match(text, start)`` and
-    the true end is kept. Truncated slices are not stored. One span per start.
-    A window or completion timeout fails closed through the end of the text.
-    Once a match covers later text, the next window starts after that covered
-    end instead of scanning the same suffix again.
-    """
+
+def _apply_merged(text: str, merged: list[tuple[int, int]], replacement: str) -> str:
+    parts: list[str] = []
+    prev = 0
+    for span_start, span_end in merged:
+        parts.append(text[prev:span_start])
+        parts.append(replacement)
+        prev = span_end
+    parts.append(text[prev:])
+    return "".join(parts)
+
+
+def _scan_extra(pattern: Any, text: str) -> list[tuple[int, int]]:
+    """Locate one extra pattern with bounded windows and full-text completion."""
     if not text:
-        return text
+        return []
     step = _EXTRA_CHUNK - _EXTRA_OVERLAP
     if step < 1:
         step = 1
@@ -564,172 +368,19 @@ def _sub_extra(pattern: Any, text: str, replacement: str) -> str:
         if timed_out or end == n:
             break
         win = max(next_win, covered_max_end)
-    if not found:
-        return text
-    merged: list[tuple[int, int]] = []
-    for span_start, span_end in sorted(found.items()):
-        if span_end <= span_start:
-            continue
-        if merged and span_start < merged[-1][1]:
-            if span_end > merged[-1][1]:
-                merged[-1] = (merged[-1][0], span_end)
-            continue
-        merged.append((span_start, span_end))
-    parts: list[str] = []
-    prev = 0
-    for span_start, span_end in merged:
-        parts.append(text[prev:span_start])
-        parts.append(replacement)
-        prev = span_end
-    parts.append(text[prev:])
-    return "".join(parts)
+    return _merge_spans(found)
 
 
-def _norm_key(key: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "_", key.strip().strip("'\"").lower()).strip("_")
+def _sub_extra_count(pattern: Any, text: str, replacement: str) -> tuple[str, int]:
+    merged = _scan_extra(pattern, text)
+    if not merged:
+        return text, 0
+    return _apply_merged(text, merged, replacement), len(merged)
 
 
-def _has_suffix(norm: str, suffixes: tuple[str, ...]) -> bool:
-    return any(norm == suffix or norm.endswith("_" + suffix) for suffix in suffixes)
-
-
-def _env_parts(name: str) -> list[str]:
-    return [part for part in re.sub(r"[^A-Za-z0-9]+", "_", name).upper().split("_") if part]
-
-
-def _env_marked_secret(name: str) -> bool:
-    """True when an environment-style name says the value is a secret.
-
-    ``GITHUB_TOKEN`` and ``OPENAI_API_KEY`` match. ``TOKEN_COUNT`` and
-    ``MAX_TOKENS`` do not. A bare ``TOKEN`` does not: that word is too common.
-    """
-    parts = _env_parts(name)
-    if not parts or parts == ["TOKEN"]:
-        return False
-    hard = any(part in _HARD_PARTS for part in parts)
-    if any(part in _COUNTER_PARTS for part in parts) and not hard:
-        return False
-    if hard or "TOKEN" in parts:
-        return True
-    if "API" in parts and "KEY" in parts:
-        return True
-    if "ACCESS" in parts and "KEY" in parts:
-        return True
-    if "PRIVATE" in parts and "KEY" in parts:
-        return True
-    return False
-
-
-def _looks_env_name(key: str) -> bool:
-    return bool(re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", key.strip().strip("'\"")))
-
-
-def _key_class(key: str) -> str:
-    """``any`` wipes every value. ``token`` wipes explicit literals. ``shaped`` wipes credential-like values."""
-    raw = key.strip().strip("'\"")
-    norm = _norm_key(raw)
-    if not norm:
-        return ""
-    if _has_suffix(norm, _ANY_SUFFIXES):
-        return "any"
-    if _looks_env_name(raw) and _env_marked_secret(raw):
-        return "any"
-    if _has_suffix(norm, _TOKEN_SUFFIXES):
-        return "token"
-    if _has_suffix(norm, _SHAPED_SUFFIXES):
-        return "shaped"
-    if _env_marked_secret(raw):
-        return "token"
-    return ""
-
-
-def _has_actionable_pair_key(text: str, pattern: re.Pattern[str]) -> bool:
-    """True when a key-shaped prefix can change the full assignment parse."""
-    for match in pattern.finditer(text):
-        if _key_class(match.group("key")):
-            return True
-    return False
-
-
-def _looks_credential(value: str) -> bool:
-    if not value:
-        return False
-    lower = value.lower()
-    for scheme in ("bearer ", "basic "):
-        if lower.startswith(scheme):
-            rest = value[len(scheme) :].strip()
-            if len(rest) >= 8 and not any(ch.isspace() for ch in rest):
-                return True
-    if any(ch.isspace() for ch in value):
-        return False
-    if len(value) >= 12:
-        return True
-    if len(value) >= 6 and any(not ch.isalpha() for ch in value):
-        return True
-    return False
-
-
-# Ordinary dictionary words. An unquoted ``password: use`` is prose, not a
-# credential. The value is one token, so ``password: use a manager`` keeps
-# ``use``. A word not in this set (``abc``, ``hunter2``) is still removed.
-_PROSE_WORDS = frozenset(
-    """
-    a an the and or but if then else of to in on for with at by from as is are
-    was were be been being it its this that these those i you we they he she me
-    my your our their his her not no yes do does did done use used using user
-    users manager managers manage managed management please change changed
-    required require required optional policy policies password passwords
-    secret secrets token tokens key keys value values note notes text word
-    words only just also into over after before about above below between
-    through during without within again further once here there when where why
-    how all each few more most other some such than too very can will should
-    would could may might must need make made see saw get got set let put keep
-    take good new old first last long great little own same right high low
-    small large next early public private strong weak safe best better full
-    sure still back well even much many both under off out up down now so
-    because while which who what whose have has had having say said go going
-    come came want wanted know known think thought look looks like really
-    actually simply thanks thank hello help helpful via per etc example sample
-    enabled disabled missing empty default hidden stored rotated unset blank
-    unknown practice practices workflow workflows material materials string
-    strings field fields memory memories budget characters auth model based
-    role preferences preference handling storage hygiene scanning detection
-    rotation quarterly following current previous next local remote always
-    never often sometimes please using used user manager
-    """.split()
-)
-
-
-def _is_prose_word(value: str) -> bool:
-    """True when ``value`` is one ordinary dictionary word, not a secret."""
-    word = value.strip().strip(".,:;!?)]}")
-    if not word:
-        return False
-    parts = [part for part in re.split(r"[-']", word.lower()) if part]
-    return bool(parts) and all(part in _PROSE_WORDS for part in parts)
-
-
-def _should_wipe(kind: str, value: str, *, explicit: bool, replacement: str) -> bool:
-    if not kind or value == "" or value == replacement:
-        return False
-    if not explicit and _is_prose_word(value):
-        return False
-    if kind == "any":
-        return True
-    if explicit and kind == "token":
-        return True
-    if kind in {"token", "shaped"} and _looks_credential(value):
-        return True
-    return False
-
-
-def _has_trigger(text: str) -> bool:
-    if "=" in text or ":" in text or "@" in text:
-        return True
-    if any(prefix in text for prefix in _PREFIXES):
-        return True
-    lower = text.lower()
-    return "bearer " in lower or "private key" in lower
+def _sub_extra(pattern: Any, text: str, replacement: str) -> str:
+    """Replace every match of one extra pattern. Nothing past a window is left raw."""
+    return _sub_extra_count(pattern, text, replacement)[0]
 
 
 def _sync_hash(meta: dict[str, Any], prefix: str, before: Any, after: Any) -> None:
@@ -751,7 +402,7 @@ def _sync_hash(meta: dict[str, Any], prefix: str, before: Any, after: Any) -> No
 
 
 class Redactor:
-    """Built-in patterns plus optional extras. Safe to share across stores."""
+    """Trace redaction adapter around the canonical workspace engine."""
 
     def __init__(
         self,
@@ -768,6 +419,7 @@ class Redactor:
         self.use_env = use_env
         self._env_raw: Optional[str] = None
         self._env_compiled: tuple[Any, ...] = ()
+        self._core = _WorkspaceRedactor((), enabled=True, replacement=replacement)
         self._extra = _compile_list(extra_patterns or (), strict=True)
 
     def is_enabled(self) -> bool:
@@ -791,137 +443,75 @@ class Redactor:
         self._env_compiled = compiled
         return compiled + self._extra
 
-    def _sub_token(self, pattern: re.Pattern[str], require_digit: bool, text: str) -> str:
-        replacement = self.replacement
+    def _core_redactor(self) -> _WorkspaceRedactor:
+        if self._core.replacement != self.replacement:
+            self._core.replacement = self.replacement
+        return self._core
 
-        def repl(match: re.Match[str]) -> str:
-            token = match.group(0)
-            if require_digit and not any(ch.isdigit() for ch in token):
-                return token
-            return replacement
+    def _apply_extras(self, text: str, extras: tuple[Any, ...]) -> tuple[str, int]:
+        out = text
+        count = 0
+        for pattern in extras:
+            out, n = _sub_extra_count(pattern, out, self.replacement)
+            count += n
+        return out, count
 
-        return pattern.sub(repl, text)
+    def _apply_extras_obj(self, value: Any, extras: tuple[Any, ...]) -> tuple[Any, int]:
+        if isinstance(value, dict):
+            out: dict[Any, Any] = {}
+            count = 0
+            for raw_key, raw_val in value.items():
+                if isinstance(raw_key, str):
+                    stored_key, key_count = self._apply_extras(raw_key, extras)
+                    count += key_count
+                else:
+                    stored_key = raw_key
+                stored_val, val_count = self._apply_extras_obj(raw_val, extras)
+                count += val_count
+                out[stored_key] = stored_val
+            return out, count
+        if isinstance(value, list):
+            children = [self._apply_extras_obj(item, extras) for item in value]
+            return [item for item, _ in children], sum(n for _, n in children)
+        if isinstance(value, tuple):
+            children = [self._apply_extras_obj(item, extras) for item in value]
+            return tuple(item for item, _ in children), sum(n for _, n in children)
+        if isinstance(value, str):
+            return self._apply_extras(value, extras)
+        return value, 0
 
-    def _sub_url(self, match: re.Match[str]) -> str:
-        if match.group(2) == self.replacement:
-            return match.group(0)
-        return f"{match.group(1)}{self.replacement}{match.group(3)}"
-
-    def _sub_auth(self, match: re.Match[str]) -> str:
-        if match.group(4) == self.replacement:
-            return match.group(0)
-        return f"{match.group(1)}{match.group(2)}{match.group(3)}{self.replacement}"
-
-    def _sub_bearer(self, match: re.Match[str]) -> str:
-        if match.group(2) == self.replacement:
-            return match.group(0)
-        return f"{match.group(1)}{self.replacement}"
-
-    def _sub_pair(self, match: re.Match[str]) -> str:
-        key = match.group("key")
-        kind = _key_class(key)
-        if not kind:
-            return match.group(0)
-        quote = match.group("q")
-        value = match.group("qval") if quote else match.group("val")
-        if value is None or not _should_wipe(
-            kind, value, explicit=quote is not None, replacement=self.replacement
-        ):
-            return match.group(0)
-        key_quote = match.groupdict().get("q1")
-        shown = f"{key_quote}{key}{key_quote}" if key_quote else key
-        if quote:
-            return f"{shown}{match.group('sep')}{quote}{self.replacement}{quote}"
-        return f"{shown}{match.group('sep')}{self.replacement}"
-
-    def _apply_pairs(self, text: str, pattern: re.Pattern[str]) -> str:
-        """Replace secret assignments.
-
-        A non-secret key does not consume the rest of the match, so
-        ``note: password: hunter2`` still redacts ``hunter2``.
-        """
-        out: list[str] = []
-        pos = 0
-        while pos < len(text):
-            match = pattern.search(text, pos)
-            if match is None:
-                out.append(text[pos:])
-                break
-            rendered = self._sub_pair(match)
-            if rendered == match.group(0):
-                nxt = match.end("key")
-                if nxt <= pos:
-                    nxt = pos + 1
-                out.append(text[pos:nxt])
-                pos = nxt
-                continue
-            out.append(text[pos : match.start()])
-            out.append(rendered)
-            pos = match.end()
-        return "".join(out)
+    def redact(self, text: str) -> Redaction:
+        """Redact one string and return the canonical counted result."""
+        if not isinstance(text, str):
+            raise TypeError("redact expects str")
+        if not self.is_enabled() or not text:
+            return Redaction(text, 0)
+        if text == self.replacement:
+            return Redaction(text, 0)
+        core = self._core_redactor().redact(text)
+        extras = self._compiled_extras()
+        if not extras:
+            return core
+        out, count = self._apply_extras(core.text, extras)
+        return Redaction(out, core.count + count)
 
     def redact_text(self, text: str) -> str:
         if not self.is_enabled() or not isinstance(text, str) or text == "":
             return text
-        if text == self.replacement:
-            return text
-        env_raw = os.environ.get("AGENTS_TRACE_REDACT_EXTRA", "") if self.use_env else ""
-        has_extra = bool(self._extra) or bool(env_raw.strip())
-        triggered = _has_trigger(text)
-        if not has_extra and not triggered:
-            return text
-        extras = self._compiled_extras() if has_extra else ()
-        out = text
-        if triggered:
-            out = _PEM.sub(self.replacement, out)
-            if "://" in text and "@" in text:
-                out = _URL_USERINFO.sub(self._sub_url, out)
-            out = _AUTH.sub(self._sub_auth, out)
-            out = _BEARER.sub(self._sub_bearer, out)
-            for pattern, require_digit in _TOKEN_SPECS:
-                out = self._sub_token(pattern, require_digit, out)
-            out = self._apply_pairs(out, _JSON_PAIR)
-            if _has_actionable_pair_key(out, _ASSIGN_HEAD):
-                out = self._apply_pairs(out, _ASSIGN)
-            if _has_actionable_pair_key(out, _COLON_HEAD):
-                out = self._apply_pairs(out, _COLON)
-        for pattern in extras:
-            out = _sub_extra(pattern, out, self.replacement)
-        return out
+        return self.redact(text).text
+
+    def redact_obj_counted(self, value: Any, *, key: Optional[str] = None, force: bool = False) -> tuple[Any, int]:
+        if not self.is_enabled():
+            return value, 0
+        out, count = self._core_redactor().redact_obj_counted(value, key=key, force=force)
+        extras = self._compiled_extras()
+        if not extras:
+            return out, count
+        out, extra_count = self._apply_extras_obj(out, extras)
+        return out, count + extra_count
 
     def redact_obj(self, value: Any, *, key: Optional[str] = None, force: bool = False) -> Any:
-        if not self.is_enabled():
-            return value
-        if isinstance(value, dict):
-            out: dict[Any, Any] = {}
-            for raw_key, raw_val in value.items():
-                key_text = raw_key if isinstance(raw_key, str) else None
-                kind = _key_class(key_text) if key_text else ""
-                child_force = force or kind in {"any", "token"}
-                stored_key = self.redact_text(raw_key) if isinstance(raw_key, str) else raw_key
-                out[stored_key] = self.redact_obj(raw_val, key=key_text, force=child_force)
-            return out
-        if isinstance(value, list):
-            return [self.redact_obj(item, force=force) for item in value]
-        if isinstance(value, tuple):
-            return tuple(self.redact_obj(item, force=force) for item in value)
-        if isinstance(value, str):
-            if value == "" or value == self.replacement:
-                return value
-            if force:
-                return self.replacement
-            if key and _should_wipe(
-                _key_class(key), value, explicit=True, replacement=self.replacement
-            ):
-                return self.replacement
-            return self.redact_text(value)
-        if isinstance(value, bool) or value is None:
-            return value
-        if isinstance(value, (int, float)):
-            if force or (key and _key_class(key) in {"any", "token"}):
-                return self.replacement
-            return value
-        return value
+        return self.redact_obj_counted(value, key=key, force=force)[0]
 
     def redact_event(self, event: TraceEvent) -> None:
         """Mutate ``event`` in place. Caller-owned dicts are copied, not edited."""
