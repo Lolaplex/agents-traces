@@ -46,8 +46,19 @@ def _process_session() -> str:
     return sid
 
 
+def _parent_traced() -> bool:
+    return os.environ.get("AGENTS_TRACES_PARENT_TRACED", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
 def is_tracing_enabled() -> bool:
     """Check if traces directory exists or explicit environment variable is set."""
+    if _parent_traced():
+        return False
     if os.environ.get("AGENTS_TRACES_DIR"):
         return True
     return get_default_traces_dir().is_dir()
