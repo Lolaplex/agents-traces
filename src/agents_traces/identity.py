@@ -187,6 +187,10 @@ class SessionRecord:
     goal: str = ""
     status: str = ""
     result: str = ""
+    # Portable actor key (channel alias like `telegram:123`, member id,
+    # or DID) — the form that survives a host boundary. `user` stays the
+    # host-local uid; synced readers resolve `actor` -> local uid.
+    actor: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         d = {
@@ -197,7 +201,7 @@ class SessionRecord:
         }
         for key in ("workspace", "persona", "channel", "conversation", "workdir",
                     "last_active", "prev_session",
-                    "goal", "status", "result"):
+                    "goal", "status", "result", "actor"):
             value = getattr(self, key)
             if value:
                 d[key] = value
@@ -220,6 +224,7 @@ class SessionRecord:
             goal=str(data.get("goal") or ""),
             status=str(data.get("status") or ""),
             result=str(data.get("result") or ""),
+            actor=str(data.get("actor") or ""),
         )
 
 
@@ -428,7 +433,7 @@ class IdentityStore:
 
     def _mint_session(self, user: UserRecord, *, persona: str = "",
                       channel: str = "", conversation: str = "",
-                      workdir: str = "") -> SessionRecord:
+                      workdir: str = "", actor: str = "") -> SessionRecord:
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         return SessionRecord(
             id=mint_session_id(),
@@ -441,6 +446,7 @@ class IdentityStore:
             workdir=workdir,
             created_at=now,
             last_active=now,
+            actor=actor,
         )
 
     def _ensure_user(self, *, alias: str, user_id: str = "", did: str = "") -> UserRecord:
@@ -515,7 +521,8 @@ class IdentityStore:
                 sid = None
         if not sid:
             return None
-        return SessionRecord(id=sid, user="", start_date=today_utc(), created_at="")
+        return SessionRecord(id=sid, user="", start_date=today_utc(), created_at="",
+                             actor=alias)
 
     def _record_rollover(self, session_id: str, prev_session: str) -> None:
         """Persist the rollover link as a trace event (best effort)."""
@@ -586,7 +593,11 @@ class IdentityStore:
             session = _valid_id(session, "session")
             existing = sessions.get(session)
             known_alias_user = self.find_by_alias(alias) if alias else None
-            if user_id or (existing is not None and existing.user):
+            existing_actor = (
+                str(getattr(existing, "actor", "") or "")
+                if existing is not None else ""
+            )
+            if user_id or (existing is not None and (existing.user or existing_actor)):
                 trace_uid = ""
             elif known_alias_user is not None:
                 trace_uid = self._user_id_from_traces(session, days=30)
@@ -594,13 +605,16 @@ class IdentityStore:
                 trace_uid = self._user_id_from_traces(session)
             users_before = len(self._users)
             person = self._ensure_user(
-                alias=alias,
+                # A synced record's `actor` alias self-heals here: it binds to
+                # the locally-minted uid instead of dangling as a foreign u_.
+                alias=alias or existing_actor,
                 user_id=user_id or (existing.user if existing is not None else "") or trace_uid,
             )
             users_dirty = len(self._users) != users_before or not self.path.exists()
             rec = existing or SessionRecord(
                 id=session,
                 user=person.id,
+                actor=alias,
                 start_date=today_utc(),
                 workspace=self.ws_id,
                 # an unknown session lands on the first persona: it was the
@@ -613,6 +627,9 @@ class IdentityStore:
             )
             if existing and conversation and not rec.conversation:
                 rec.conversation = conversation
+                sessions.put(rec)
+            if existing and alias and not rec.actor:
+                rec.actor = alias
                 sessions.put(rec)
             if not existing:
                 sessions.put(rec)
@@ -634,7 +651,7 @@ class IdentityStore:
             rec = sessions.put(
                 self._mint_session(person, persona=persona_id,
                                    channel=channel, conversation=conversation,
-                                   workdir=workdir))
+                                   workdir=workdir, actor=alias))
             self.save()
             return Resolved(user=person, session=rec, alias=alias)
 
@@ -650,9 +667,15 @@ class IdentityStore:
         if traced is not None:
             if not traced.user:
                 traced.user = person.id
+            if not traced.actor:
+                traced.actor = alias
             existing = sessions.get(traced.id)
             if existing:
                 traced = existing
+                if alias and not traced.actor:
+                    traced.actor = alias
+                    if _ID_OK.match(traced.id):
+                        sessions.put(traced)
             else:
                 traced.workspace = self.ws_id
                 traced.persona = persona_id
@@ -692,7 +715,7 @@ class IdentityStore:
         if stale is not None:
             rec = self._mint_session(person, persona=persona_id,
                                      channel=channel, conversation=conversation,
-                                     workdir=workdir)
+                                     workdir=workdir, actor=alias)
             rec.prev_session = stale.id
             self._record_rollover(rec.id, stale.id)
             sessions.put(rec)
@@ -702,14 +725,16 @@ class IdentityStore:
         # One active session per (workspace, user, persona) in DM mode. In
         # room mode the conversation is the shared key, so a second human
         # must find the same record instead of forking a private session.
-        stored = sessions.list(
-            persona=persona_id,
-            user="" if conversation else person.id,
-        )
+        stored = sessions.list(persona=persona_id)
         if conversation:
             stored = [r for r in stored if r.conversation == conversation]
         else:
-            stored = [r for r in stored if not r.conversation]
+            # Match on the local uid or the portable actor key — a session
+            # synced from another host carries a foreign `user` but the same
+            # `actor` alias.
+            stored = [r for r in stored
+                      if not r.conversation
+                      and (r.user == person.id or (alias and r.actor == alias))]
         if stored:
             rec = max(stored,
                       key=lambda r: (r.last_active or r.created_at, r.id))
@@ -725,7 +750,8 @@ class IdentityStore:
                 rec = SessionRecord(
                     id=old, user=person.id, start_date=today_utc(),
                     workspace=self.ws_id, persona=persona_id,
-                    channel=channel, workdir=workdir, created_at="")
+                    channel=channel, workdir=workdir, created_at="",
+                    actor=alias)
                 sessions.put(rec)
                 self.save()
                 return Resolved(user=person, session=rec, alias=alias, legacy=True)
@@ -733,7 +759,7 @@ class IdentityStore:
         rec = sessions.put(
             self._mint_session(person, persona=persona_id,
                                channel=channel, conversation=conversation,
-                               workdir=workdir))
+                               workdir=workdir, actor=alias))
         self.save()
         return Resolved(user=person, session=rec, alias=alias)
 
