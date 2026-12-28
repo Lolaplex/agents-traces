@@ -8,10 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `assemble_messages(after=…)` returns only what is newer than an event time.
 - `--help-json` emits `cordis_expose: true` so agents-harness auto-mounts this package's commands as Cordis tools when no checked-in manifest exists (#32/#34).
 - Batch replication ingest APIs (`claim_event_keys_batch`, `append_replicated_events`, and `TraceStore.append_replicated_events`) claim a batch of event identities with one dedupe-index read and one atomic write instead of one rewrite per event.
 
 ### Changed
+- `merge_agent_mcp` now delegates MCP server registration to `agents_workspace.apps.set_connected`; the bundled per-app config merge copy (JSONC stripping, Zed settings/tool-permission merging) is removed.
 - `--help-json` now emits a curated `commands` map with usage, `side_effects`, and JSON parameters (was a raw argparse dump). agents-harness Cordis discovery can classify and argv-map suite calls live; `audit`/`seal`/`verify`/`stats`/`sessions` and friends are exposed per command.
 - Write-time secret redaction now delegates built-in text and structured-object credential handling to the canonical `agents_workspace.redact` engine, while the trace adapter retains event mutation, digest/sha/chars resynchronization, `AGENTS_TRACE_REDACT`, and `AGENTS_TRACE_REDACT_EXTRA` policy (#35/#17).
 

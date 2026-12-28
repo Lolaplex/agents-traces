@@ -115,3 +115,14 @@ def test_assemble_evicts_old_tool_stdio_keeps_user():
         assert tool_bodies[0].startswith("<stdio")
         assert "early" not in tool_bodies[0]
         assert "late" in tool_bodies[1]
+
+
+def test_assemble_after_keeps_only_newer_messages():
+    with tempfile.TemporaryDirectory() as tmp:
+        store = TraceStore(traces_dir=tmp)
+        record_message("s1", "user", "old", store=store)
+        seen = store.get_events_for_session("s1")[-1].ts
+        assert assemble_messages("s1", store=store, after=seen) == []
+        record_message("s1", "assistant", "new", store=store)
+        msgs = assemble_messages("s1", store=store, after=seen)
+        assert [m["content"].split("\n")[-1] for m in msgs] == ["new"]

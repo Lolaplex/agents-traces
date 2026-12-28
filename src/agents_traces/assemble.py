@@ -424,8 +424,11 @@ def assemble_messages(
     include_tools: bool = False,
     include_prev_session: bool = True,
     room_mode: Optional[bool] = None,
+    after: str = "",
 ) -> list[dict[str, Any]]:
     """Rebuild a prompt projection, not the log.
+
+    ``after`` keeps only what is newer than that event time.
 
     Traces stay append-only and complete. Each turn in the prompt is a frozen
     preview; overflow is a <ref digest=…> into this session, not an LLM summary.
@@ -500,6 +503,8 @@ def assemble_messages(
     events = []
     for e in all_events:
         ts = e.ts or ""
+        if after and ts <= after:
+            continue
         if any(first <= ts <= last and id(e) != cover for first, last, cover in covered):
             continue
         events.append(e)
