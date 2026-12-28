@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `render_system_prompt` / `system_messages` accept a `template` — the system-prompt layout is now per-deployment configuration instead of hardcoded. Slots `{instructions}` / `{skill_catalog}` / `{runtime_context}` splice the same rendered sections the default layout produces; unknown slots pass through untouched, and the default (empty template) rendering is byte-identical to the previous layout. Deployments can drop or reorder whole sections — a frozen-world replay can omit the runtime/session metadata without code changes.
 
 ### Fixed
+- Sessions that name their kind (`routine:<name>`, `routine:ask:<id>`) work again. They were refused as invalid, so every scheduled turn without a chat of its own ended before it began.
 - `IdentityStore.bind_alias` moves a channel handle to one person instead of giving it to two.
 - Automatic MCP interceptor tracing is suppressed when `AGENTS_TRACES_PARENT_TRACED` is truthy, preventing duplicate `tool_call` events when agents-harness already traces parent `call_job` executions; direct `TraceStore.append` writes remain unaffected.
 - Redaction safety and scaling: URL userinfo matching is bounded and skipped without URL evidence, extra-pattern scans no longer recomplete contiguously covered long suffixes, pair parsing is skipped when no actionable secret key exists, regex scan/completion failures redact through EOF, and the `sk-` token shape now matches the canonical cross-repo pattern.

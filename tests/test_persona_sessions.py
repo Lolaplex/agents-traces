@@ -40,6 +40,22 @@ class PersonaSessions(unittest.TestCase):
         self.assertTrue((self.ws.personas / "ops" / "sessions"
                          / f"{b.session.id}.json").is_file())
 
+    def test_session_that_names_its_kind_is_kept_and_found_again(self):
+        store = IdentityStore(workspace=self.ws)
+        sessions = SessionStore(self.ws)
+        for sid in ("routine:daily", "routine:ask:0123456789ab"):
+            made = store.resolve(channel="local", user="me", session=sid)
+            self.assertEqual(made.session.id, sid)
+            self.assertEqual(sessions.get(sid).id, sid)
+            self.assertIn(sid, [row.id for row in sessions.list()])
+            files = [f.name for f in self.ws.personas.glob("*/sessions/*")]
+            self.assertFalse([name for name in files if ":" in name])
+            self.assertTrue(sessions.delete(sid))
+            self.assertIsNone(sessions.get(sid))
+        for bad in ("routine:", ":daily", "routine:../x", "routine:a/b"):
+            with self.assertRaises(ValueError):
+                store.resolve(channel="local", user="me", session=bad)
+
     def test_session_id_is_ulid_prefixed(self):
         sid = mint_session_id()
         self.assertTrue(sid.startswith("ses_"))
