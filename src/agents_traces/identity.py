@@ -34,12 +34,14 @@ except ImportError:  # an older agents-workspace has no temporary chats
     _temporary = None  # type: ignore[assignment]
 
 _ID_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+# A session may name its kind first: ``routine:<name>``, ``routine:ask:<id>``.
+_SESSION_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)*$")
 
 
 def _valid_id(raw: str, kind: str) -> str:
     """Ids become file names under the workspace: no separators, no dots."""
     v = (raw or "").strip()
-    if not _ID_OK.match(v):
+    if not (_SESSION_OK if kind == "session" else _ID_OK).match(v):
         raise ValueError(f"invalid {kind} id: {raw!r}")
     return v
 
@@ -255,7 +257,8 @@ class SessionStore:
         if _temporary is not None and _temporary.is_temporary(sid):
             # Kept with the rest of the chat, so closing it removes this too.
             return _temporary.folder(self.ws, sid) / f"record-{_valid_id(persona, 'persona')}.json"
-        return self._dir(persona) / (sid + ".json")
+        # Windows allows no colon in a file name; no id contains a tilde.
+        return self._dir(persona) / (sid.replace(":", "~") + ".json")
 
     def put(self, rec: SessionRecord, persona: str = "") -> SessionRecord:
         p = persona or rec.persona or self.ws.default_persona or "default"
@@ -271,7 +274,7 @@ class SessionStore:
 
     def get(self, session_id: str, persona: str = "") -> Optional[SessionRecord]:
         # an id that cannot be stored simply does not exist
-        if not _ID_OK.match(session_id or ""):
+        if not _SESSION_OK.match(session_id or ""):
             return None
         personas = [persona] if persona else self._personas_of(session_id)
         for p in personas:
@@ -302,7 +305,7 @@ class SessionStore:
                       and (e / "sessions").is_dir())
 
     def delete(self, session_id: str, persona: str = "") -> bool:
-        if not _ID_OK.match(session_id or ""):
+        if not _SESSION_OK.match(session_id or ""):
             return False
         personas = [persona] if persona else self._personas_of(session_id)
         for p in personas:
