@@ -28,6 +28,11 @@ try:
 except ImportError:
     Workspace = None  # type: ignore[assignment]
 
+try:
+    from agents_workspace import temporary as _temporary
+except ImportError:  # an older agents-workspace has no temporary chats
+    _temporary = None  # type: ignore[assignment]
+
 _ID_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
 
@@ -246,7 +251,11 @@ class SessionStore:
         return self.ws.personas / _valid_id(persona, "persona") / "sessions"
 
     def _path(self, persona: str, session_id: str) -> Path:
-        return self._dir(persona) / (_valid_id(session_id, "session") + ".json")
+        sid = _valid_id(session_id, "session")
+        if _temporary is not None and _temporary.is_temporary(sid):
+            # Kept with the rest of the chat, so closing it removes this too.
+            return _temporary.folder(self.ws, sid) / f"record-{_valid_id(persona, 'persona')}.json"
+        return self._dir(persona) / (sid + ".json")
 
     def put(self, rec: SessionRecord, persona: str = "") -> SessionRecord:
         p = persona or rec.persona or self.ws.default_persona or "default"
@@ -264,7 +273,7 @@ class SessionStore:
         # an id that cannot be stored simply does not exist
         if not _ID_OK.match(session_id or ""):
             return None
-        personas = [persona] if persona else self._persona_ids()
+        personas = [persona] if persona else self._personas_of(session_id)
         for p in personas:
             try:
                 path = self._path(p, session_id)
@@ -278,6 +287,12 @@ class SessionStore:
                     continue
         return None
 
+    def _personas_of(self, session_id: str) -> list[str]:
+        if _temporary is not None and _temporary.is_temporary(session_id):
+            root = _temporary.folder(self.ws, session_id)
+            return sorted(path.stem[len("record-"):] for path in root.glob("record-*.json"))
+        return self._persona_ids()
+
     def _persona_ids(self) -> list[str]:
         root = self.ws.personas
         if not root.is_dir():
@@ -289,7 +304,7 @@ class SessionStore:
     def delete(self, session_id: str, persona: str = "") -> bool:
         if not _ID_OK.match(session_id or ""):
             return False
-        personas = [persona] if persona else self._persona_ids()
+        personas = [persona] if persona else self._personas_of(session_id)
         for p in personas:
             try:
                 path = self._path(p, session_id)
