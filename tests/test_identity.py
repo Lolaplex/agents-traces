@@ -344,3 +344,15 @@ def test_identity_and_session_store_standalone_without_agents_workspace(tmp_path
     assert resolved.user.id.startswith("u_")
     assert resolved.session.persona == "default"
     assert (host / "personas" / "default" / "sessions" / f"{resolved.session.id}.json").is_file()
+
+
+def test_bind_alias_moves_the_handle_to_one_person(tmp_path):
+    path = tmp_path / "users.json"
+    store = IdentityStore(path)
+    owner = store.resolve(channel="web", user="me", new_session=True).user.id
+    other = store.resolve(channel="telegram", user="42", new_session=True).user.id
+    store.bind_alias(owner, "telegram:42")
+
+    fresh = IdentityStore(path)
+    assert fresh.find_by_alias("telegram:42").id == owner
+    assert fresh.get_user(other).aliases == []
