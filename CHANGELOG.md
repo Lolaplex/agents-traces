@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The record of a temporary chat lives with the chat instead of in the persona, so it is in no list and goes when the chat is closed.
 - `assemble_messages(after=…)` returns only what is newer than an event time.
 - `--help-json` emits `cordis_expose: true` so agents-harness auto-mounts this package's commands as Cordis tools when no checked-in manifest exists (#32/#34).
 - Batch replication ingest APIs (`claim_event_keys_batch`, `append_replicated_events`, and `TraceStore.append_replicated_events`) claim a batch of event identities with one dedupe-index read and one atomic write instead of one rewrite per event.
