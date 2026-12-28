@@ -417,13 +417,22 @@ class IdentityStore:
         return self._users.get(user_id)
 
     def bind_alias(self, user_id: str, alias: str) -> UserRecord:
+        """Give ``alias`` to this person. An alias names one person, so it is
+        taken from anyone who had it before."""
         self._ensure()
         user = self._users.get(user_id)
         if user is None:
             raise KeyError(user_id)
-        if alias and alias not in user.aliases:
+        if not alias:
+            return user
+        others = [u for u in self._users.values() if u is not user and alias in u.aliases]
+        for other in others:
+            other.aliases.remove(alias)
+        if alias not in user.aliases:
             user.aliases.append(alias)
-            self.save()
+        elif not others:
+            return user
+        self.save()
         return user
 
     def _mint_session(self, user: UserRecord, *, persona: str = "",
