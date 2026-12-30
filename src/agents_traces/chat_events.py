@@ -106,6 +106,7 @@ def record_chat_message(
     sync_scope: str = "none",
     natural_key: str = "",
     ts: str = "",
+    metadata_extra: Mapping[str, Any] | None = None,
 ) -> TraceEvent:
     """Append a schema-tagged chat turn while preserving legacy readers."""
     conv, conv_dict = _conversation_parts(conversation, platform, space_id, channel_id, thread_id)
@@ -127,7 +128,7 @@ def record_chat_message(
         natural_key = "chatmsg:{}:{}:{}".format(
             _part(platform_meta["platform"]), _part(conv), _part(platform_meta["message_id"])
         )
-    extra: dict[str, Any] = {"schema": CHAT_SCHEMA}
+    extra: dict[str, Any] = {**(metadata_extra or {}), "schema": CHAT_SCHEMA}
     if conv:
         extra["conversation"] = conv
         extra["conversation_ref"] = conv_dict

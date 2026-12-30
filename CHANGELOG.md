@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `assemble_messages(speaker=…)` for chats in which several personas answer: the words of the others come from outside.
+- `record_chat_message(metadata_extra=…)` stores further fields with a chat message, for example the question a turn ended with.
 - The record of a temporary chat lives with the chat instead of in the persona, so it is in no list and goes when the chat is closed.
 - `assemble_messages(after=…)` returns only what is newer than an event time.
 - `--help-json` emits `cordis_expose: true` so agents-harness auto-mounts this package's commands as Cordis tools when no checked-in manifest exists (#32/#34).
