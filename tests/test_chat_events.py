@@ -356,3 +356,12 @@ def test_conversation_trace_resume_is_not_sender_scoped(tmp_path, monkeypatch):
         trace_lookup=store.find_latest_session,
     )
     assert resolved.session.id == "ses_shared"
+
+
+def test_chat_message_carries_further_fields_but_keeps_its_schema(tmp_path):
+    store = TraceStore(traces_dir=tmp_path)
+    record_chat_message("s", "assistant", "Which one?", store=store, channel="web",
+                        metadata_extra={"question": {"question": "Which one?"}, "schema": "other"})
+    stored = store.get_events_for_session("s")[0].metadata
+    assert stored["question"] == {"question": "Which one?"}
+    assert stored["schema"] == "agents-traces.chat/v1"
