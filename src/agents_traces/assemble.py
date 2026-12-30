@@ -424,6 +424,7 @@ def assemble_messages(
     include_tools: bool = False,
     include_prev_session: bool = True,
     room_mode: Optional[bool] = None,
+    speaker: str = "",
     after: str = "",
 ) -> list[dict[str, Any]]:
     """Rebuild a prompt projection, not the log.
@@ -432,6 +433,10 @@ def assemble_messages(
 
     Traces stay append-only and complete. Each turn in the prompt is a frozen
     preview; overflow is a <ref digest=…> into this session, not an LLM summary.
+
+    ``speaker`` is for a chat in which several personas answer: what the others
+    said comes as ``[name] ...`` from outside, not as the speaker's own words,
+    and without tool steps, because those name nobody.
     """
     target = store or TraceStore()
     files = target.list_trace_files(days=days)
@@ -549,7 +554,10 @@ def assemble_messages(
             )
             if suffix:
                 content = f"{content}\n{suffix}" if content else suffix
-            if is_room and role == "user":
+            said_by = str(_meta(event).get("persona") or "")
+            if speaker and role == "assistant" and said_by and said_by != speaker:
+                role, content = "user", f"[{said_by}] {content}"
+            elif is_room and role == "user":
                 label = speaker_labels.get(_actor_key(event), "")
                 if label:
                     content = f"{label}: {content}" if content else f"{label}:"
@@ -566,7 +574,7 @@ def assemble_messages(
                 content = f"{content}\n[reactions: {'; '.join(reaction_bits)}]" if content else f"[reactions: {'; '.join(reaction_bits)}]"
             content = stamp_content(event.ts or "", content)
             out.append({"role": role, "content": content})
-        elif include_tools and event.type == "tool_call":
+        elif include_tools and not speaker and event.type == "tool_call":
             name = event.tool or "tool"
             args = event.args if isinstance(event.args, dict) else {}
             result = event.result
