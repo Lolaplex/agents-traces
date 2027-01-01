@@ -128,6 +128,19 @@ def session_chat(
             }
             if refs:
                 turn["binary_refs"] = refs
+            raw_thinking = meta.get("thinking")
+            if isinstance(raw_thinking, list):
+                joined = "\n\n".join(
+                    item for item in raw_thinking if isinstance(item, str) and item.strip()
+                )
+                if joined:
+                    turn["thinking"] = joined
+            elif isinstance(raw_thinking, str) and raw_thinking.strip():
+                turn["thinking"] = raw_thinking.strip()
+            if meta.get("interrupted"):
+                turn["interrupted"] = meta.get("interrupted")
+            if isinstance(meta.get("error"), str) and meta.get("error"):
+                turn["error"] = str(meta.get("error"))
             turns.append(turn)
         elif include_tools and event.type == "tool_call":
             result = event.result
@@ -195,6 +208,15 @@ def render_markdown(chat: dict[str, Any]) -> str:
         if kind == "message":
             lines.append(f"## {_one_line(turn.get('role') or 'user')} · {ts}")
             lines.append("")
+            thinking = turn.get("thinking")
+            if isinstance(thinking, str) and thinking:
+                lines.append("<details>")
+                lines.append("<summary>Thinking</summary>")
+                lines.append("")
+                lines.append(thinking)
+                lines.append("")
+                lines.append("</details>")
+                lines.append("")
             lines.append(str(turn.get("content") or ""))
             for bit in _binary_lines(turn.get("binary_refs") or []):
                 lines.append(bit)
