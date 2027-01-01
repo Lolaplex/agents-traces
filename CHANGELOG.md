@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `session_chat` and `render_markdown` in `agents_traces.export` now preserve persisted `thinking` metadata (rendered as a collapsible `<details><summary>Thinking</summary>` block in Markdown) along with `interrupted` and `error` message metadata.
 - `assemble_messages(speaker=…)` for chats in which several personas answer: the words of the others come from outside.
 - `record_chat_message(metadata_extra=…)` stores further fields with a chat message, for example the question a turn ended with.
 - The record of a temporary chat lives with the chat instead of in the persona, so it is in no list and goes when the chat is closed.
